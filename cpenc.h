@@ -105,6 +105,26 @@ size_t cpenc_max_compressed_size(size_t src_len);
  * that claims v8 and carries no checksum. */
 uint32_t cpenc_crc32(const void *p, size_t n);
 
+/* ─── Incremental CRC-32 (slice patching) ───────────────────────────────
+ * CRC-32 is affine, so for two equal-length messages C(a XOR b) =
+ * C(a) XOR C(b) XOR C(0^n).  Replacing a slice [off, off+len) of a stored
+ * block changes it by a delta that is zero everywhere else, which means the
+ * block's whole-block CRC can be updated from the old CRC, the delta and
+ * three zero-run CRCs — O(len + log total), with no whole-block read.
+ *
+ * cpenc_crc32_combine(crc1, crc2, len2) returns the CRC of buf1||buf2 given
+ * the CRCs of the two parts and the length of the second (zlib's
+ * crc32_combine semantics).
+ *
+ * cpenc_crc32_patch() takes the block's current CRC in *out, the old and new
+ * bytes of the changed slice, and where that slice sits in a `total`-byte
+ * block, and stores the block's new CRC.  Returns 0, or -1 on a bad range or
+ * allocation failure (in which case *out is untouched). */
+uint32_t cpenc_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2);
+int      cpenc_crc32_patch(uint32_t crc, uint32_t *out,
+                           const void *oldp, const void *newp,
+                           size_t len, uint64_t off, uint64_t total);
+
 #ifdef __cplusplus
 }
 #endif

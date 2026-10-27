@@ -98,6 +98,73 @@ uint32_t cpenc_crc32(const void *p, size_t n) {
         c = crc32_tab[(c ^ b[i]) & 0xFF] ^ (c >> 8);
     return c ^ 0xFFFFFFFFu;
 }
+
+/* ── Incremental CRC-32: patch one slice of a stored block ─────────────
+ * CRC-32 over GF(2) is affine.  For equal-length messages,
+ *     C(a XOR b) = C(a) XOR C(b) XOR C(0^n)
+ * so a block whose bytes change only inside [off, off+len) has
+ *     C(new) = C(old) XOR C(delta placed at off) XOR C(0^total)
+ * with delta = old XOR new and zeros elsewhere.  Placing it is the zlib
+ * crc32_combine construction: combine(C(0^off), C(delta), len) and then
+ * combine(..., C(0^suffix), suffix).  Everything is O(len + log total). */
+static uint32_t gf2_times(const uint32_t *mat, uint32_t vec) {
+    uint32_t sum = 0;
+    while (vec) { if (vec & 1) sum ^= *mat; vec >>= 1; mat++; }
+    return sum;
+}
+static void gf2_square(uint32_t *sq, const uint32_t *m) {
+    for (int n = 0; n < 32; n++) sq[n] = gf2_times(m, m[n]);
+}
+uint32_t cpenc_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2) {
+    uint32_t even[32], odd[32];
+    if (len2 == 0) return crc1;
+    /* operator for one zero bit, then squared for two, four, ... bits */
+    odd[0] = 0xEDB88320u;
+    { uint32_t row = 1; for (int n = 1; n < 32; n++) { odd[n] = row; row <<= 1; } }
+    gf2_square(even, odd);            /* two bits */
+    gf2_square(odd, even);            /* four bits */
+    for (;;) {
+        gf2_square(even, odd);
+        if (len2 & 1) crc1 = gf2_times(even, crc1);
+        len2 >>= 1;
+        if (len2 == 0) break;
+        gf2_square(odd, even);
+        if (len2 & 1) crc1 = gf2_times(odd, crc1);
+        len2 >>= 1;
+        if (len2 == 0) break;
+    }
+    return crc1 ^ crc2;
+}
+/* CRC of n zero bytes, by doubling: C(0^(2n)) = combine(C(0^n), C(0^n), n). */
+static uint32_t crc_zeros(uint64_t n) {
+    uint32_t acc = 0;             /* C("") */
+    uint32_t blk = 0xD202EF8Du;   /* C(0^1) */
+    uint64_t len = 1;
+    while (n) {
+        if (n & 1) acc = cpenc_crc32_combine(acc, blk, (size_t)len);
+        n >>= 1;
+        if (!n) break;
+        blk = cpenc_crc32_combine(blk, blk, (size_t)len);
+        len <<= 1;
+    }
+    return acc;
+}
+int cpenc_crc32_patch(uint32_t crc, uint32_t *out,
+                      const void *oldp, const void *newp,
+                      size_t len, uint64_t off, uint64_t total) {
+    if (!out || len == 0 || off > total || len > total - off) return -1;
+    uint8_t *d = malloc(len);
+    if (!d) return -1;
+    const uint8_t *a = oldp, *b = newp;
+    for (size_t i = 0; i < len; i++) d[i] = (uint8_t)(a[i] ^ b[i]);
+    uint64_t suf = total - off - len;
+    uint32_t placed = cpenc_crc32_combine(
+        cpenc_crc32_combine(crc_zeros(off), cpenc_crc32(d, len), len),
+        crc_zeros(suf), (size_t)suf);
+    free(d);
+    *out = crc ^ placed ^ crc_zeros(total);
+    return 0;
+}
 /* Payload length (bytes after the 12-byte header, excluding a v8 trailer).
  * compressed_size always counted "everything after the header", so the only
  * translation a v8 block needs is dropping the 4 trailer bytes. */
