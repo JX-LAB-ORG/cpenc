@@ -716,6 +716,41 @@ static uint32_t h_enc(const uint8_t *d,size_t n,const uint8_t lens[256],const ui
 
 static int h_dec(const uint8_t **sp,const uint8_t *end,uint8_t *dst,size_t n);
 static _Thread_local int t_in_worker = 0;
+/* ── segment-size policy ────────────────────────────────────────
+ * The encoder splits a large block into independently decodable sub-blocks.
+ * The size used to be the CPENC_SEG_SIZE compile-time constant; it is now a
+ * process-wide setting so a caller can trade ratio against per-segment
+ * decode granularity.  The setting must stay a pure function of the
+ * configuration: the determinism note at the segmentation branch below
+ * explains why it may not be derived from the thread count.
+ *
+ * 0 means "not configured", which keeps the built-in default.  The range is
+ * bounded because below 4KB the per-segment header/length-table overhead
+ * dominates (and the decoder's max-segment bound assumes 4KB).  The upper
+ * bound is the default, not 8MB, because a segment larger than the default
+ * buys nothing and costs: measured on 8MB blocks, 512KB -> 1MB/2MB leaves the
+ * ratio byte-identical (segments are then themselves segmented by the
+ * 2x rule below, at 64KB inside), while a one-segment decode gets 2.3-8x
+ * slower and whole-block throughput drops 14-20%.  So the knob only turns
+ * down; CPENC_CHUNK keeps its old unclamped semantics for benchmarks.
+ * Rounding down to a power of two makes the split arithmetic exact and keeps
+ * the documented sizes stable: a caller asking for 100KB gets 64KB back, not
+ * a size that happens to depend on the input. */
+#define SEG_CFG_MIN (4u << 10)
+#define SEG_CFG_MAX CPENC_SEG_SIZE
+static size_t seg_cfg;          /* 0 = CPENC_SEG_SIZE */
+size_t cpenc_set_segment_size(size_t bytes) {
+    if (bytes == 0) { seg_cfg = 0; return CPENC_SEG_SIZE; }
+    if (bytes < SEG_CFG_MIN) bytes = SEG_CFG_MIN;
+    if (bytes > SEG_CFG_MAX) bytes = SEG_CFG_MAX;
+    size_t p = 1;
+    while (p <= bytes / 2) p <<= 1;     /* floor to a power of two */
+    seg_cfg = p;
+    return p;
+}
+size_t cpenc_segment_size(void) {
+    return seg_cfg ? seg_cfg : CPENC_SEG_SIZE;
+}
 /* ── segment-level parallelism ─────────────────────────────────
  * v5 segments are independent: compress/decompress them across
  * threads.  Opt-in: default auto (only for enough segments),
@@ -2344,13 +2379,40 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
      * can price it and the block fell to RAW at 1.00x where xz reaches
      * 1.17x.  The spread test below segments those without paying the
      * per-segment overhead on blocks that really are homogeneous. */
+    /* Segment size.  It is the content-isolation granularity (big enough
+     * that the per-segment table costs fade, small enough to keep mixed
+     * regions apart), and it must be a pure function of the configuration
+     * and the DATA: an earlier version widened it to sl/nthr ("one big
+     * chunk per core"), which made the encoder's output depend on
+     * CPENC_THREADS.  The nested calls a top-level block makes — the match
+     * layer recompressing its token stream (ref_try), and every segment a
+     * worker compresses — run this same code, and ref_try runs on the main
+     * thread where the t_in_worker guard is clear, so a thread count of 4
+     * cut an 8MB records block into 2MB chunks at the top and 1MB chunks
+     * inside the match layer instead of the 512KB both used at t=1.  4 x
+     * 1MB chunks is exactly the pathological split for that token stream:
+     * 1MB < 2*seg_sz forces the 64KB fallback, whose chunks then trip the
+     * constant-block test (ent < 1.0) and switch segmentation off entirely,
+     * and 1373045 bytes became 1540207 (6.1095x -> 5.4464x).  The pool
+     * splits by the shared counter now, so the per-core chunking buys
+     * nothing: the configured size feeds 4 workers just as well, and the
+     * top level is bit-identical at any thread count.
+     *
+     * cpenc_set_segment_size() is the supported knob; CPENC_CHUNK remains
+     * the benchmark hook and wins over it (see the hook below).  Either way
+     * the value is the same for every call in the block, so neither can
+     * reintroduce a thread-count dependency. */
+    size_t seg_sz = cpenc_segment_size();
     int want_seg = (sl >= CPENC_SEG_MIN);
     /* The spread test must not fire on a block that is already one
      * segment: n_seg would be 1 and the recursive call would re-enter
      * this branch with the same size — infinite recursion (a 256KB
      * segment of records overflowed the stack the moment SEG_SIZE was
-     * raised above the 128KB test threshold). */
-    if (!want_seg && sl > CPENC_SEG_SIZE && sl >= (128u << 10)) {
+     * raised above the 128KB test threshold).  It compares against the
+     * *configured* size, so a larger setting suppresses this sub-1MB split
+     * (the block is not even two segments long at that granularity); the
+     * 64KB fallback below still applies exactly as before. */
+    if (!want_seg && sl > seg_sz && sl >= (128u << 10)) {
         size_t w = 1024, nw = 16;
         double lo = 9.0, hi = 0.0;
         if (sl / w >= nw) {
@@ -2363,29 +2425,14 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
             want_seg = (hi - lo) > 1.0;
         }
     }
-    /* Segment size.  SEG_SIZE is the content-isolation granularity (big
-     * enough that the per-segment table costs fade, small enough to keep
-     * mixed regions apart), and it must be a pure function of the DATA:
-     * an earlier version widened it to sl/nthr ("one big chunk per
-     * core"), which made the encoder's output depend on CPENC_THREADS.
-     * The nested calls a top-level block makes — the match layer
-     * recompressing its token stream (ref_try), and every segment a
-     * worker compresses — run this same code, and ref_try runs on the
-     * main thread where the t_in_worker guard is clear, so a thread
-     * count of 4 cut an 8MB records block into 2MB chunks at the top and
-     * 1MB chunks inside the match layer instead of the 512KB both used
-     * at t=1.  4 x 1MB chunks is exactly the pathological split for that
-     * token stream: 1MB < 2*SEG_SIZE forces the 64KB fallback, whose
-     * chunks then trip the constant-block test (ent < 1.0) and switch
-     * segmentation off entirely, and 1373045 bytes became 1540207
-     * (6.1095x -> 5.4464x).  The pool splits by the shared counter now,
-     * so the per-core chunking buys nothing: 512KB tasks feed 4 workers
-     * just as well, and the top level is bit-identical at any thread
-     * count. */
-    size_t seg_sz = CPENC_SEG_SIZE;
     int nthr = seg_threads(16);
     if (sl < 2 * seg_sz) seg_sz = (64u << 10);   /* too small to split coarsely */
-    if (!no_lz) {   /* tuning hook: top level only (nested calls pass no_lz) */
+    /* Env tuning hook: top level only (nested calls pass no_lz).  Its
+     * precedence is deliberate and documented: CPENC_CHUNK, when set to a
+     * value >= 4096, overrides cpenc_set_segment_size().  It keeps the old
+     * unrounded semantics because existing benchmark scripts pass values
+     * that were never validated. */
+    if (!no_lz) {
         const char *cs = getenv("CPENC_CHUNK");
         if (cs) { long v = atol(cs); if (v >= 4096) seg_sz = (size_t)v; }
     }
@@ -3279,18 +3326,68 @@ int cpenc_decompress_range(const void *sv, size_t sl, void *dv, size_t dcap,
     const uint8_t *s = (const uint8_t *)sv;
     uint8_t *d = (uint8_t *)dv;
     if (!s || !d || sl < CPENC_HEADER_SIZE || len > dcap) return -1;
+    /* Same ceiling the full decoder enforces before allocating. */
+    if (sl > CPENC_MAX_BLOCK + 64) return -1;
     if (off > (size_t)-1 - len || off + len > orig_len) return -1;
-    if (len == 0) return 0;
     CPEncHeader h;
     memcpy(&h, s, CPENC_HEADER_SIZE);
     if (h.magic != CPENC_MAGIC || h.version < 1 || h.version > CPENC_VERSION) return -1;
+    if (len == 0) return 0;
 
     /* A HEX wrapper records the folded length, so its stride is not SEG and
      * it cannot be range-decoded; neither can a SEG header whose size does
      * not match what the container says the block holds.  Both fall through
      * to a full decode sized by the caller's number. */
-    if (h.stride != CPENC_STRIDE_SEG || (size_t)h.original_size != orig_len) {
-        /* One stream: no interior entry point, so decode and copy. */
+    int range_ok = (h.stride == CPENC_STRIDE_SEG &&
+                    (size_t)h.original_size == orig_len);
+
+    const uint8_t *lens = NULL;
+    const uint8_t *end = s + sl;
+    uint32_t n_seg = 0;
+    if (range_ok) {
+        const uint8_t *p = s + CPENC_HEADER_SIZE;
+        if (p + 4 > end) return -1;
+        n_seg = ld32le(p); p += 4;
+        /* Same bound the full decoder uses: the encoder's finest granularity
+         * is 4 KiB, so a legal block cannot have more segments than that
+         * implies. */
+        if (n_seg < 1 || n_seg > orig_len / (4u << 10) + 2) return -1;
+        if ((size_t)(end - p) < (size_t)n_seg * 4) return -1;
+        lens = p;
+
+        /* Validation pass over the whole table, not just the segments this
+         * range needs.  Two reasons, both found by an adversarial review:
+         *
+         *  1. A segment can itself be HEX, and a HEX sub-block records the
+         *     FOLDED length in its header.  Walking by that number puts every
+         *     later segment at the wrong offset, and the decoder would then
+         *     return another segment's bytes with rc=0.  Such a block is
+         *     decoded whole instead (cpenc_decompress handles a SEG-of-HEX).
+         *  2. The per-segment CRCs cover decoded bytes, not the locator
+         *     metadata: the length table and each sub-block's original_size
+         *     are unverified.  Requiring the declared sizes to tile
+         *     orig_len exactly is the cheap invariant that catches a flipped
+         *     table entry or header, which would otherwise slide later
+         *     segments while a partial read still "succeeded". */
+        const uint8_t *q = p + (size_t)n_seg * 4;
+        size_t sum = 0;
+        for (uint32_t k = 0; k < n_seg; k++) {
+            uint32_t clen = ld32le(lens + (size_t)k * 4);
+            if (clen < CPENC_HEADER_SIZE || (size_t)(end - q) < clen) return -1;
+            CPEncHeader sh;
+            memcpy(&sh, q, CPENC_HEADER_SIZE);
+            if (sh.magic != CPENC_MAGIC || sh.version < 1 || sh.version > CPENC_VERSION)
+                return -1;
+            if (sh.stride == CPENC_STRIDE_HEX) { range_ok = 0; break; }
+            if (sh.original_size == 0 || sum + sh.original_size > orig_len) return -1;
+            sum += sh.original_size;
+            q += clen;
+        }
+        if (range_ok && sum != orig_len) return -1;
+    }
+
+    if (!range_ok) {
+        /* One stream (or a SEG the table walk cannot serve): decode and copy. */
         size_t olen = orig_len;
         uint8_t *tmp = malloc(olen ? olen : 1);
         if (!tmp) return -1;
@@ -3301,28 +3398,16 @@ int cpenc_decompress_range(const void *sv, size_t sl, void *dv, size_t dcap,
         return rc;
     }
 
-    const uint8_t *p = s + CPENC_HEADER_SIZE;
-    const uint8_t *end = s + sl;
-    if (p + 4 > end) return -1;
-    uint32_t n_seg = ld32le(p); p += 4;
-    /* Same bound the full decoder uses: the encoder's finest granularity is
-     * 4 KiB, so a legal block cannot have more segments than that implies. */
-    if (n_seg < 1 || n_seg > orig_len / (4u << 10) + 2) return -1;
-    if ((size_t)(end - p) < (size_t)n_seg * 4) return -1;
-    const uint8_t *lens = p;
-    const uint8_t *sp = p + (size_t)n_seg * 4;
-
+    const uint8_t *sp = s + CPENC_HEADER_SIZE + 4 + (size_t)n_seg * 4;
     size_t uoff = 0;            /* uncompressed offset of segment k */
     uint8_t *tmp = NULL;
     size_t tmpcap = 0;
     int rc = 0;
     for (uint32_t k = 0; k < n_seg && uoff < off + len; k++) {
         uint32_t clen = ld32le(lens + (size_t)k * 4);
-        if (clen < CPENC_HEADER_SIZE || (size_t)(end - sp) < clen) { rc = -1; break; }
         CPEncHeader sh;
         memcpy(&sh, sp, CPENC_HEADER_SIZE);
         size_t ulen = sh.original_size;
-        if (sh.magic != CPENC_MAGIC || ulen == 0 || uoff + ulen > orig_len) { rc = -1; break; }
         if (uoff + ulen > off && uoff < off + len) {
             if (ulen > tmpcap) {
                 uint8_t *nt = realloc(tmp, ulen);
@@ -3425,9 +3510,12 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
         if(sl < CPENC_HEADER_SIZE + 4) return -1;
         uint32_t n_seg = (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24);
         p += 4;
-        /* The encoder splits at CPENC_SEG_SIZE (512KB), except below 1MB,
-         * where it drops to 64KB to keep mixed blocks apart — and CPENC_CHUNK
-         * may lower that to 4KB.  The bound has to be the floor, not the
+        /* The encoder splits at CPENC_SEG_SIZE (512KB) by default, except
+         * below 1MB, where it drops to 64KB to keep mixed blocks apart;
+         * cpenc_set_segment_size() or CPENC_CHUNK may lower that to 4KB.
+         * This decoder deliberately reads no policy: every sub-block
+         * carries its own header, so the bound only needs the encoder's
+         * floor.  The bound has to be the floor, not the
          * default: bounding it by 512KB rejected real encoder output (a
          * 512KB REF2 column arrives as 9 segments, not 1) and made blocks
          * that had compressed fine impossible to read back.  The old /4

@@ -45,7 +45,9 @@ extern "C" {
  * repeat, even if the head sample looked unmatchable. */
 #define REF_DUP_MIN 0.10
 #define CPENC_LAG_NONE 0
-#define CPENC_SEG_SIZE  (512u << 10)  /* content-isolation granularity: 64KB segments spent ~35% of a structured table on per-segment tables */
+#define CPENC_SEG_SIZE  (512u << 10)  /* default content-isolation granularity (cpenc_set_segment_size
+                                      * changes it per process): 64KB segments spent ~35% of a
+                                      * structured table on per-segment tables */
 #define CPENC_SEG_MIN   (1u << 20)    /* block must be >= 1MB to segment */
 #define CPENC_LAG_MIN  16
 #define CPENC_LAG_MAX  255      /* lag byte stores the lag itself */
@@ -83,6 +85,32 @@ typedef struct {
 int cpenc_compress(const void *src, size_t src_len,
                    void *dst, size_t *dst_len,
                    int max_order);
+
+/* Encoder policy: target size of the independent sub-blocks a large block is
+ * split into.  0 = built-in default (CPENC_SEG_SIZE, 512 KiB).  Accepted
+ * range: 4 KiB .. CPENC_SEG_SIZE, rounded down to a power of two; values
+ * outside the range are clamped to the nearest end.  Returns the value
+ * actually in effect.
+ *
+ * The knob only turns down.  Measured on 8 MiB blocks, going below the
+ * default is a straight trade of ratio for random-read latency — 256 KiB
+ * halves a one-segment decode and costs 0.7% (records) to 4.5% (text);
+ * above the default nothing improves, because segments then get segmented
+ * again by the 2x rule (512KB -> 1MB made a one-segment decode 2.3x slower
+ * with an identical ratio).
+ *
+ * Decoders do not need this: every sub-block carries its own header, so a
+ * container written with any segment size is readable by any build.
+ *
+ * Precedence when an encoder picks the size: CPENC_CHUNK (the benchmark
+ * tuning hook — a value >= 4096, top-level blocks only) overrides
+ * cpenc_set_segment_size(), which overrides the default.  The setting is
+ * process-wide policy: set it before compressing, not concurrently with a
+ * compress call.  It is a pure function of the configuration and the input,
+ * never of CPENC_THREADS, which is what keeps the output byte-identical at
+ * any thread count. */
+size_t cpenc_set_segment_size(size_t bytes);
+size_t cpenc_segment_size(void);
 
 /* Decompress src_len bytes from src into dst.
  *
