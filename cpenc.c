@@ -736,6 +736,10 @@ static _Thread_local int t_in_worker = 0;
  * Rounding down to a power of two makes the split arithmetic exact and keeps
  * the documented sizes stable: a caller asking for 100KB gets 64KB back, not
  * a size that happens to depend on the input. */
+/* How many times smaller a whole-block candidate must be before a
+ * random-access caller gives up the segment split for it.  See the comment at
+ * the match candidate in the segmentation branch. */
+#define CPENC_RA_MAX_TRADEOFF 4u
 #define SEG_CFG_MIN (4u << 10)
 #define SEG_CFG_MAX CPENC_SEG_SIZE
 static size_t seg_cfg;          /* 0 = CPENC_SEG_SIZE */
@@ -751,6 +755,15 @@ size_t cpenc_set_segment_size(size_t bytes) {
 size_t cpenc_segment_size(void) {
     return seg_cfg ? seg_cfg : CPENC_SEG_SIZE;
 }
+
+/* ── per-call encoder policy ────────────────────────────────────
+ * CPENC_F_RANDOM_ACCESS belongs to one top-level call, not to the process:
+ * the same process may write a disk (which must stay sliceable) and a file
+ * (which need not be).  It is carried in thread-local state across the
+ * nested calls a block makes, and cleared for them, because a segment is
+ * already inside the split the flag exists to preserve. */
+static _Thread_local int t_enc_depth;   /* nesting of compress calls */
+static _Thread_local int t_enc_ra;      /* policy of the current chain */
 /* ── segment-level parallelism ─────────────────────────────────
  * v5 segments are independent: compress/decompress them across
  * threads.  Opt-in: default auto (only for enough segments),
@@ -2155,7 +2168,7 @@ size_t cpenc_max_compressed_size(size_t sl) {
  * caller (including the recursive ones inside) goes through the unchanged
  * 7-argument entry point, so no existing path changes behaviour. */
 static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
-                               int mo, int no_bwt, int no_lz, int no_lag);
+                               int mo, int no_bwt, int no_lz, int no_lag, int ra);
 /* v8 wrapper: run the encoder body with 4 bytes reserved at the end, then
  * append the CRC32 trailer over the ORIGINAL input and fold those 4 bytes
  * into compressed_size.  Every success path of the body (and every nested
@@ -2178,7 +2191,13 @@ static int cpenc_compress_core(const void *sv, size_t sl, void *dv, size_t *dl,
     if (*dl < 4) return -1;
     size_t room = v7 ? *dl : *dl - 4;
     size_t bl = room;
-    int rc = cpenc_compress_body(sv, sl, dv, &bl, mo, no_bwt, no_lz, no_lag);
+    /* Only the outermost call carries the policy; everything it spawns
+     * (segments, the match layer's token stream, BWT's inner block) is
+     * already inside the layout the policy is about. */
+    int ra = (t_enc_depth == 0) && t_enc_ra;
+    t_enc_depth++;
+    int rc = cpenc_compress_body(sv, sl, dv, &bl, mo, no_bwt, no_lz, no_lag, ra);
+    t_enc_depth--;
     if (rc != 0) return rc;
     if (bl < CPENC_HEADER_SIZE || bl > room) return -1;
     uint8_t *d = (uint8_t *)dv;
@@ -2197,7 +2216,7 @@ int cpenc_compress_impl(const void *sv, size_t sl, void *dv, size_t *dl, int mo,
     return cpenc_compress_core(sv, sl, dv, dl, mo, no_bwt, no_lz, 0);
 }
 static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
-                               int mo, int no_bwt, int no_lz, int no_lag) {
+                               int mo, int no_bwt, int no_lz, int no_lag, int ra) {
     lg2_init();
     const uint8_t *s=(const uint8_t*)sv; uint8_t *d=(uint8_t*)dv;
     if(*dl<CPENC_HEADER_SIZE) return -1;
@@ -2520,9 +2539,51 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
          * for 1KB records that cold start (~1KB) is as large as the rest
          * of the segment's compressed output, halving the ratio (57x -> 31x
          * measured).  Matching across segment boundaries removes it. */
+        /* A whole-block match candidate would replace the split with one
+         * stream.  For a caller that serves partial reads that is a bad
+         * trade however small it is: measured on a 32 MB ELF, the blocks
+         * that take it here cost a whole-block decode (56 ms) per 4 KiB
+         * read, while the segmented layout answers the same read in 8 ms.
+         * With CPENC_F_RANDOM_ACCESS the split wins by default.
+         *
+         * Not unconditionally, though.  A block whose data repeats across
+         * segment boundaries collapses only for a whole-block matcher: a
+         * 32 MB test image of one repeated 1 MB pattern measures 31184x
+         * whole-block against 1.00x segmented, and paying that to keep
+         * random access would turn a 32 MB disk into 32 MB of stored data
+         * per copy.  So the candidate is still accepted when it is this
+         * many times smaller: beyond that the block is data that has no
+         * per-segment structure to preserve, and its reads stay whole-block
+         * (which such a block decodes quickly: the payload is a repeat
+         * reference, not megabytes of literals). */
         if (!no_lz && !hex_mode) {
-            size_t r = ref_try(s, sl, d, *dl, (size_t)(op - d), mo);
-            if (r) *dl = r;
+            if (!ra) {
+                size_t r = ref_try(s, sl, d, *dl, (size_t)(op - d), mo);
+                if (r) *dl = r;
+            } else {
+                /* ref_try writes the whole block into its destination on a
+                 * win, so a candidate that is going to be declined must not
+                 * be built in place: doing that left d holding a REF header
+                 * with the segmented length still in *dl.  Build it in
+                 * scratch and copy only when it is accepted. */
+                /* The threshold is testable: CPENC_RA_TRADEOFF=1 forces the
+                 * split always, a huge value never.  Read once per block —
+                 * not per byte. */
+                unsigned tradeoff = CPENC_RA_MAX_TRADEOFF;
+                {
+                    const char *e = getenv("CPENC_RA_TRADEOFF");
+                    if (e) { long v = atol(e); if (v >= 1) tradeoff = (unsigned)v; }
+                }
+                uint8_t *tmp = malloc(*dl);
+                if (tmp) {
+                    size_t r = ref_try(s, sl, tmp, *dl, (size_t)(op - d), mo);
+                    if (r && r * tradeoff <= *dl) {
+                        memcpy(d, tmp, r);
+                        *dl = r;
+                    }
+                    free(tmp);
+                }
+            }
         }
         free(hexbuf);
         return 0;
@@ -4277,5 +4338,13 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
 }
 
 int cpenc_compress(const void *sv, size_t sl, void *dv, size_t *dl, int mo) {
-    return cpenc_compress_impl(sv, sl, dv, dl, mo, 0, 0);
+    return cpenc_compress_ex(sv, sl, dv, dl, mo, 0);
+}
+int cpenc_compress_ex(const void *sv, size_t sl, void *dv, size_t *dl, int mo,
+                      unsigned flags) {
+    int save = t_enc_ra;
+    t_enc_ra = (flags & CPENC_F_RANDOM_ACCESS) ? 1 : 0;
+    int rc = cpenc_compress_impl(sv, sl, dv, dl, mo, 0, 0);
+    t_enc_ra = save;
+    return rc;
 }

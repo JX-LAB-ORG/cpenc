@@ -232,6 +232,73 @@ static void test_determinism(const uint8_t *in, size_t n) {
     cpenc_set_segment_size(0);
 }
 
+/* Random-access policy: a block must stay segmented unless a whole-block
+ * candidate is far smaller.  Both halves of that rule are exercised here
+ * because they are opposite decisions on the same input. */
+static void test_random_access(void) {
+    printf("[s7] CPENC_F_RANDOM_ACCESS keeps blocks readable piecewise\n");
+    size_t bs = 8u << 20, pat = 1u << 20;
+    uint8_t *in = malloc(bs);
+    if (!in) { CHK(0, "alloc"); return; }
+    /* One megabyte of noise repeated eight times: a whole-block matcher
+     * collapses it (measured 31184x) while every 512 KiB segment sees only
+     * noise (1.00x).  That is exactly the case the tradeoff bound exists
+     * for. */
+    for (size_t i = 0; i < pat; i++) in[i] = rnd8();
+    for (size_t i = pat; i < bs; i++) in[i] = in[i % pat];
+
+    size_t cap = cpenc_max_compressed_size(bs) + 64, cl;
+    uint8_t *c = malloc(cap), *out = malloc(bs);
+
+    /* default: whole-block candidate wins */
+    cl = cap;
+    CHK(cpenc_compress_ex(in, bs, c, &cl, 2, 0) == 0, "default compress");
+    uint8_t def_stride = c[3];
+    size_t def_len = cl;
+
+    /* random access, bound at its default: ref is >4x smaller, so it is
+     * still accepted and the output matches the default */
+    cl = cap;
+    CHK(cpenc_compress_ex(in, bs, c, &cl, 2, CPENC_F_RANDOM_ACCESS) == 0, "RA compress");
+    CHK(def_stride != CPENC_STRIDE_SEG && c[3] == def_stride && cl == def_len,
+        "a block with no per-segment structure keeps the whole-block form");
+
+    /* Random access with the bound forced to "never accept a whole-block
+     * candidate": the split must win.  (The bound is a multiplier — a
+     * candidate is taken when it is at least that many times smaller, so a
+     * huge value means never.) */
+    setenv("CPENC_RA_TRADEOFF", "1000000000", 1);
+    cl = cap;
+    CHK(cpenc_compress_ex(in, bs, c, &cl, 2, CPENC_F_RANDOM_ACCESS) == 0, "RA/1 compress");
+    unsetenv("CPENC_RA_TRADEOFF");
+    CHK(c[3] == CPENC_STRIDE_SEG, "the bound keeps a block segmented when the cost is small enough");
+    size_t dl = bs;
+    CHK(cpenc_decompress(c, cl, out, &dl) == 0 && dl == bs && !memcmp(out, in, bs),
+        "the segmented block still round-trips");
+    /* and the reason it exists: a 4 KiB read decodes its segment, not the block */
+    uint8_t piece[4096];
+    CHK(cpenc_decompress_range(c, cl, piece, sizeof piece, bs, bs / 2, sizeof piece) == 0 &&
+        !memcmp(piece, in + bs / 2, sizeof piece), "a 4 KiB range reads back correctly");
+
+    /* text-like data already segments under the default policy: the flag
+     * must not change its bytes */
+    size_t tn = 4u << 20;
+    for (size_t i = 0; i < tn; i++) in[i] = (uint8_t)"the quick brown fox jumps over "[i % 34];
+    cl = cap;
+    CHK(cpenc_compress_ex(in, tn, c, &cl, 2, 0) == 0, "text default compress");
+    size_t tdef = cl;
+    uint8_t *keep = malloc(tdef);
+    if (keep) {
+        memcpy(keep, c, tdef);
+        cl = cap;
+        CHK(cpenc_compress_ex(in, tn, c, &cl, 2, CPENC_F_RANDOM_ACCESS) == 0, "text RA compress");
+        CHK(cl == tdef && !memcmp(c, keep, tdef),
+            "data that already segments is byte-identical under the flag");
+        free(keep);
+    }
+    free(in); free(c); free(out);
+}
+
 int main(void) {
     /* The tuning hook has precedence over the API, so an inherited value
      * would silently defeat the segment counts below. */
@@ -248,6 +315,7 @@ int main(void) {
     test_range(in, n);
     test_env_precedence(in, n);
     test_determinism(in, n);
+    test_random_access();
 
     printf("=== cpenc_segment_test: %d failure(s) ===\n", failed);
     free(in);

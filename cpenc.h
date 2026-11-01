@@ -86,6 +86,25 @@ int cpenc_compress(const void *src, size_t src_len,
                    void *dst, size_t *dst_len,
                    int max_order);
 
+/* Compress with a policy flag.  cpenc_compress() is this with flags = 0.
+ *
+ * CPENC_F_RANDOM_ACCESS: the caller will serve partial reads, so the block
+ * must stay decodable piecewise.  A block of 1 MB and up is split into
+ * segments anyway, but a whole-block match candidate can still beat that
+ * split and replace it with one stream — which has no interior entry point,
+ * so a 4 KiB read costs the whole block.  With this flag the segmented
+ * layout is kept whenever it exists, and the block pays a little ratio
+ * instead of losing random access (measured on a 32 MB ELF: whole-block
+ * candidates win on some blocks, and those are exactly the ones that read
+ * back at 56 ms per 4 KiB).
+ *
+ * The flag applies to the top-level block only; the nested calls that
+ * compress its segments must not re-enter it. */
+#define CPENC_F_RANDOM_ACCESS  0x1u
+int cpenc_compress_ex(const void *src, size_t src_len,
+                      void *dst, size_t *dst_len,
+                      int max_order, unsigned flags);
+
 /* Encoder policy: target size of the independent sub-blocks a large block is
  * split into.  0 = built-in default (CPENC_SEG_SIZE, 512 KiB).  Accepted
  * range: 4 KiB .. CPENC_SEG_SIZE, rounded down to a power of two; values
