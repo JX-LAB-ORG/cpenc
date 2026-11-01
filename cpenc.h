@@ -143,7 +143,9 @@ int cpenc_decompress(const void *src, size_t src_len,
  * decoded whole into an `orig_len` buffer rather than trusted to be SEG.
  *
  * Returns 0 on success, -1 on a bad range, a corrupt stream or allocation
- * failure. */
+ * failure.  A zero-length range is a no-op and succeeds even at
+ * off == orig_len (there is nothing to read and nothing to check); a
+ * non-empty range that starts at the end is out of bounds and returns -1. */
 int cpenc_decompress_range(const void *src, size_t src_len,
                            void *dst, size_t dst_cap,
                            size_t orig_len, size_t off, size_t len);
