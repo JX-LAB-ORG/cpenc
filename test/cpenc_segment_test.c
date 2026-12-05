@@ -283,7 +283,7 @@ static void test_random_access(void) {
     /* text-like data already segments under the default policy: the flag
      * must not change its bytes */
     size_t tn = 4u << 20;
-    for (size_t i = 0; i < tn; i++) in[i] = (uint8_t)"the quick brown fox jumps over "[i % 34];
+    for (size_t i = 0; i < tn; i++) in[i] = (uint8_t)"the quick brown fox jumps over "[i % 31];
     cl = cap;
     CHK(cpenc_compress_ex(in, tn, c, &cl, 2, 0) == 0, "text default compress");
     size_t tdef = cl;
