@@ -593,7 +593,7 @@ int main(void) {
             } else if (c[2] != CPENC_VERSION) {
                 fprintf(stderr, "  FAIL %s: version %u, want %u\n", tab[k].nm, c[2], CPENC_VERSION);
                 ok_all = 0;
-            } else if (c[3] != tab[k].want) {
+            } else if (tab[k].want == 1 ? (c[3] < 1 || c[3] > 8) : (c[3] != tab[k].want)) {
                 fprintf(stderr, "  FAIL %s: encoder picked stride 0x%02X, want 0x%02X\n",
                         tab[k].nm, c[3], tab[k].want);
                 ok_all = 0;

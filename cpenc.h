@@ -9,7 +9,7 @@ extern "C" {
 
 /* ─── CPEnc block header (12 + stride bytes + optional CRC) ──── */
 #define CPENC_MAGIC   0x4350   /* 'CP' */
-#define CPENC_VERSION 8        /* what each version added:
+#define CPENC_VERSION 9        /* what each version added:
                                 * v2: stride remainder bytes in stream;
                                 * v3: 1 lag byte before orders (lag delta);
                                 * v4: stride 0xFE = hex-ascii to binary layer;
@@ -101,6 +101,7 @@ int cpenc_compress(const void *src, size_t src_len,
  * The flag applies to the top-level block only; the nested calls that
  * compress its segments must not re-enter it. */
 #define CPENC_F_RANDOM_ACCESS  0x1u
+#define CPENC_F_SUBSEG         0x2u
 int cpenc_compress_ex(const void *src, size_t src_len,
                       void *dst, size_t *dst_len,
                       int max_order, unsigned flags);

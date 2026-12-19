@@ -1,5 +1,15 @@
 #include "cpenc.h"
 #include <pthread.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_CRC32
+#define HWCAP_CRC32 (1 << 7)
+#endif
+#endif
+#if defined(__x86_64__)
+#include <wmmintrin.h>
+#include <smmintrin.h>
+#endif
 #include "bwt.h"
 #include <string.h>
 #include <stdlib.h>
@@ -91,22 +101,11 @@ static const uint32_t crc32_tab[256] = {
     0xBDBDF21Cu, 0xCABAC28Au, 0x53B39330u, 0x24B4A3A6u, 0xBAD03605u, 0xCDD70693u, 0x54DE5729u, 0x23D967BFu,
     0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u, 0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du,
 };
-uint32_t cpenc_crc32(const void *p, size_t n) {
-    const uint8_t *b = p;
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; i++)
-        c = crc32_tab[(c ^ b[i]) & 0xFF] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
-}
+static uint32_t crc32_sb8[8][256];
+static uint32_t crc32_pow2_mat[64][32];
+static int crc32_hw_avail = 0;
+static pthread_once_t crc32_init_once = PTHREAD_ONCE_INIT;
 
-/* ── Incremental CRC-32: patch one slice of a stored block ─────────────
- * CRC-32 over GF(2) is affine.  For equal-length messages,
- *     C(a XOR b) = C(a) XOR C(b) XOR C(0^n)
- * so a block whose bytes change only inside [off, off+len) has
- *     C(new) = C(old) XOR C(delta placed at off) XOR C(0^total)
- * with delta = old XOR new and zeros elsewhere.  Placing it is the zlib
- * crc32_combine construction: combine(C(0^off), C(delta), len) and then
- * combine(..., C(0^suffix), suffix).  Everything is O(len + log total). */
 static uint32_t gf2_times(const uint32_t *mat, uint32_t vec) {
     uint32_t sum = 0;
     while (vec) { if (vec & 1) sum ^= *mat; vec >>= 1; mat++; }
@@ -115,54 +114,167 @@ static uint32_t gf2_times(const uint32_t *mat, uint32_t vec) {
 static void gf2_square(uint32_t *sq, const uint32_t *m) {
     for (int n = 0; n < 32; n++) sq[n] = gf2_times(m, m[n]);
 }
+
+static void crc32_tables_init(void) {
+    for (int i = 0; i < 256; i++) crc32_sb8[0][i] = crc32_tab[i];
+    for (int t = 1; t < 8; t++)
+        for (int i = 0; i < 256; i++)
+            crc32_sb8[t][i] = (crc32_sb8[t - 1][i] >> 8) ^ crc32_tab[crc32_sb8[t - 1][i] & 0xFF];
+
+    /* Precompute GF(2) zero-byte shift matrices: crc32_pow2_mat[k] shifts by 2^k bytes */
+    uint32_t m1[32], m2[32], m4[32];
+    m1[0] = 0xEDB88320u;
+    { uint32_t row = 1; for (int n = 1; n < 32; n++) { m1[n] = row; row <<= 1; } }
+    gf2_square(m2, m1);                 /* 2 bits */
+    gf2_square(m4, m2);                 /* 4 bits */
+    gf2_square(crc32_pow2_mat[0], m4);  /* 8 bits = 1 byte */
+    for (int k = 1; k < 64; k++)
+        gf2_square(crc32_pow2_mat[k], crc32_pow2_mat[k - 1]);
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    crc32_hw_avail = (__builtin_cpu_supports("pclmul") && __builtin_cpu_supports("sse4.1")) ? 1 : 0;
+#elif defined(__aarch64__) && defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+    crc32_hw_avail = (getauxval(AT_HWCAP) & HWCAP_CRC32) ? 1 : 0;
+#elif defined(__ARM_FEATURE_CRC32)
+    crc32_hw_avail = 1;
+#endif
+}
+
+static inline uint32_t crc32_shift_zeros(uint32_t crc, uint64_t nbytes) {
+    if (!nbytes || !crc) return crc;
+    pthread_once(&crc32_init_once, crc32_tables_init);
+    while (nbytes) {
+        int bit = __builtin_ctzll(nbytes);
+        crc = gf2_times(crc32_pow2_mat[bit], crc);
+        nbytes &= nbytes - 1;
+    }
+    return crc;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("pclmul,sse4.1")))
+static uint32_t crc32_pclmul(const uint8_t *b, size_t n, uint32_t crc) {
+    /* Intel white-paper 64-byte PCLMULQDQ folding for IEEE CRC-32 (0xEDB88320) */
+    __m128i x0 = _mm_loadu_si128((const __m128i *)b);
+    __m128i x1 = _mm_loadu_si128((const __m128i *)(b + 16));
+    __m128i x2 = _mm_loadu_si128((const __m128i *)(b + 32));
+    __m128i x3 = _mm_loadu_si128((const __m128i *)(b + 48));
+    x0 = _mm_xor_si128(x0, _mm_cvtsi32_si128((int)crc));
+    b += 64; n -= 64;
+
+    const __m128i k12 = _mm_set_epi64x(0x00000001c6e41596LL, 0x0000000154442bd4LL);
+    while (n >= 64) {
+        __m128i t0 = _mm_clmulepi64_si128(x0, k12, 0x00);
+        __m128i t1 = _mm_clmulepi64_si128(x1, k12, 0x00);
+        __m128i t2 = _mm_clmulepi64_si128(x2, k12, 0x00);
+        __m128i t3 = _mm_clmulepi64_si128(x3, k12, 0x00);
+        x0 = _mm_xor_si128(_mm_clmulepi64_si128(x0, k12, 0x11), t0);
+        x1 = _mm_xor_si128(_mm_clmulepi64_si128(x1, k12, 0x11), t1);
+        x2 = _mm_xor_si128(_mm_clmulepi64_si128(x2, k12, 0x11), t2);
+        x3 = _mm_xor_si128(_mm_clmulepi64_si128(x3, k12, 0x11), t3);
+        x0 = _mm_xor_si128(x0, _mm_loadu_si128((const __m128i *)b));
+        x1 = _mm_xor_si128(x1, _mm_loadu_si128((const __m128i *)(b + 16)));
+        x2 = _mm_xor_si128(x2, _mm_loadu_si128((const __m128i *)(b + 32)));
+        x3 = _mm_xor_si128(x3, _mm_loadu_si128((const __m128i *)(b + 48)));
+        b += 64; n -= 64;
+    }
+    const __m128i k34 = _mm_set_epi64x(0x00000000ccaa009eLL, 0x00000001751997d0LL);
+    x1 = _mm_xor_si128(x1, _mm_xor_si128(_mm_clmulepi64_si128(x0, k34, 0x00), _mm_clmulepi64_si128(x0, k34, 0x11)));
+    x2 = _mm_xor_si128(x2, _mm_xor_si128(_mm_clmulepi64_si128(x1, k34, 0x00), _mm_clmulepi64_si128(x1, k34, 0x11)));
+    x3 = _mm_xor_si128(x3, _mm_xor_si128(_mm_clmulepi64_si128(x2, k34, 0x00), _mm_clmulepi64_si128(x2, k34, 0x11)));
+    while (n >= 16) {
+        x3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)b),
+                           _mm_xor_si128(_mm_clmulepi64_si128(x3, k34, 0x00), _mm_clmulepi64_si128(x3, k34, 0x11)));
+        b += 16; n -= 16;
+    }
+    uint8_t rem[16];
+    _mm_storeu_si128((__m128i *)rem, x3);
+    uint32_t c = 0;
+    for (int i = 0; i < 16; i++) c = crc32_tab[(c ^ rem[i]) & 0xFF] ^ (c >> 8);
+    while (n--) c = crc32_tab[(c ^ *b++) & 0xFF] ^ (c >> 8);
+    return c;
+}
+#endif
+
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("+crc")))
+static uint32_t crc32_arm64(const uint8_t *b, size_t n, uint32_t c) {
+    /* 3-way parallel crc32x for blocks >= 3072 bytes to saturate OoO pipelines */
+    while (n >= 3072) {
+        const size_t blk = 1024;
+        const uint8_t *b0 = b, *b1 = b + blk, *b2 = b + 2 * blk;
+        uint32_t c0 = c, c1 = 0, c2 = 0;
+        for (size_t i = 0; i < blk; i += 8) {
+            uint64_t w0, w1, w2;
+            memcpy(&w0, b0 + i, 8);
+            memcpy(&w1, b1 + i, 8);
+            memcpy(&w2, b2 + i, 8);
+            c0 = __builtin_aarch64_crc32x(c0, w0);
+            c1 = __builtin_aarch64_crc32x(c1, w1);
+            c2 = __builtin_aarch64_crc32x(c2, w2);
+        }
+        c = crc32_shift_zeros(c0, blk) ^ c1;
+        c = crc32_shift_zeros(c, blk) ^ c2;
+        b += 3 * blk;
+        n -= 3 * blk;
+    }
+    while (n >= 8) {
+        uint64_t w; memcpy(&w, b, 8);
+        c = __builtin_aarch64_crc32x(c, w);
+        b += 8; n -= 8;
+    }
+    while (n--) c = __builtin_aarch64_crc32b(c, *b++);
+    return c;
+}
+#endif
+
+static uint32_t crc32_update_raw(uint32_t c, const uint8_t *b, size_t n) {
+    pthread_once(&crc32_init_once, crc32_tables_init);
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    if (crc32_hw_avail) return crc32_arm64(b, n, c);
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (n >= 64 && crc32_hw_avail) return crc32_pclmul(b, n, c);
+#endif
+    while (n >= 8) {
+        uint32_t lo, hi;
+        memcpy(&lo, b, 4); memcpy(&hi, b + 4, 4);
+        c ^= lo;
+        c = crc32_sb8[7][c & 0xFF] ^ crc32_sb8[6][(c >> 8) & 0xFF] ^
+            crc32_sb8[5][(c >> 16) & 0xFF] ^ crc32_sb8[4][c >> 24] ^
+            crc32_sb8[3][hi & 0xFF] ^ crc32_sb8[2][(hi >> 8) & 0xFF] ^
+            crc32_sb8[1][(hi >> 16) & 0xFF] ^ crc32_sb8[0][hi >> 24];
+        b += 8; n -= 8;
+    }
+    while (n--) c = crc32_tab[(c ^ *b++) & 0xFF] ^ (c >> 8);
+    return c;
+}
+
+uint32_t cpenc_crc32(const void *p, size_t n) {
+    return crc32_update_raw(0xFFFFFFFFu, (const uint8_t *)p, n) ^ 0xFFFFFFFFu;
+}
+
+/* ── Incremental CRC-32: O(len + popcount(suf)) with precomputed GF(2) tables ── */
 uint32_t cpenc_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2) {
-    uint32_t even[32], odd[32];
     if (len2 == 0) return crc1;
-    /* operator for one zero bit, then squared for two, four, ... bits */
-    odd[0] = 0xEDB88320u;
-    { uint32_t row = 1; for (int n = 1; n < 32; n++) { odd[n] = row; row <<= 1; } }
-    gf2_square(even, odd);            /* two bits */
-    gf2_square(odd, even);            /* four bits */
-    for (;;) {
-        gf2_square(even, odd);
-        if (len2 & 1) crc1 = gf2_times(even, crc1);
-        len2 >>= 1;
-        if (len2 == 0) break;
-        gf2_square(odd, even);
-        if (len2 & 1) crc1 = gf2_times(odd, crc1);
-        len2 >>= 1;
-        if (len2 == 0) break;
-    }
-    return crc1 ^ crc2;
+    return crc32_shift_zeros(crc1, (uint64_t)len2) ^ crc2;
 }
-/* CRC of n zero bytes, by doubling: C(0^(2n)) = combine(C(0^n), C(0^n), n). */
-static uint32_t crc_zeros(uint64_t n) {
-    uint32_t acc = 0;             /* C("") */
-    uint32_t blk = 0xD202EF8Du;   /* C(0^1) */
-    uint64_t len = 1;
-    while (n) {
-        if (n & 1) acc = cpenc_crc32_combine(acc, blk, (size_t)len);
-        n >>= 1;
-        if (!n) break;
-        blk = cpenc_crc32_combine(blk, blk, (size_t)len);
-        len <<= 1;
-    }
-    return acc;
-}
+
 int cpenc_crc32_patch(uint32_t crc, uint32_t *out,
                       const void *oldp, const void *newp,
                       size_t len, uint64_t off, uint64_t total) {
     if (!out || len == 0 || off > total || len > total - off) return -1;
-    uint8_t *d = malloc(len);
-    if (!d) return -1;
-    const uint8_t *a = oldp, *b = newp;
-    for (size_t i = 0; i < len; i++) d[i] = (uint8_t)(a[i] ^ b[i]);
-    uint64_t suf = total - off - len;
-    uint32_t placed = cpenc_crc32_combine(
-        cpenc_crc32_combine(crc_zeros(off), cpenc_crc32(d, len), len),
-        crc_zeros(suf), (size_t)suf);
-    free(d);
-    *out = crc ^ placed ^ crc_zeros(total);
+    const uint8_t *a = (const uint8_t *)oldp;
+    const uint8_t *b = (const uint8_t *)newp;
+    uint8_t d[4096];
+    uint32_t dc = 0;
+    size_t rem = len;
+    while (rem > 0) {
+        size_t chunk = rem > sizeof(d) ? sizeof(d) : rem;
+        for (size_t i = 0; i < chunk; i++) d[i] = (uint8_t)(a[i] ^ b[i]);
+        dc = crc32_update_raw(dc, d, chunk);
+        a += chunk; b += chunk; rem -= chunk;
+    }
+    *out = crc ^ crc32_shift_zeros(dc, total - off - len);
     return 0;
 }
 /* Payload length (bytes after the 12-byte header, excluding a v8 trailer).
@@ -300,14 +412,24 @@ typedef struct { double z, a1, a2, a4, a8, w, lr, lr16, lr32, cover, ap1, ap2, r
  * run on the hot path; the match-layer gate needs only w, which costs one
  * pass over a 64KB window sample. */
 static void vfeat(const uint8_t *p, size_t n, VFeat *f, int with_rho) {
-    size_t k = n < (64u << 10) ? n : (64u << 10);
+    size_t kmax = with_rho ? (64u << 10) : (16u << 10);
+    size_t k = n < kmax ? n : kmax;
     memset(f, 0, sizeof *f);
     if (k < 16) return;
     size_t z = 0, a2 = 0, a4 = 0, a8 = 0;
-    for (size_t i = 1; i < k; i++) if (p[i] == p[i-1]) z++;
-    for (size_t i = 2; i < k; i++) if (p[i] == p[i-2]) a2++;
-    for (size_t i = 4; i < k; i++) if (p[i] == p[i-4]) a4++;
-    for (size_t i = 8; i < k; i++) if (p[i] == p[i-8]) a8++;
+    for (size_t i = 1; i < 8; i++) {
+        uint8_t c = p[i];
+        z += (c == p[i-1]);
+        if (i >= 2) a2 += (c == p[i-2]);
+        if (i >= 4) a4 += (c == p[i-4]);
+    }
+    for (size_t i = 8; i < k; i++) {
+        uint8_t c = p[i];
+        z  += (c == p[i-1]);
+        a2 += (c == p[i-2]);
+        a4 += (c == p[i-4]);
+        a8 += (c == p[i-8]);
+    }
     f->z = (double)z / (double)(k - 1);
     f->a1 = f->z;
     f->a2 = (double)a2 / (double)(k - 2);
@@ -336,22 +458,39 @@ static void vfeat(const uint8_t *p, size_t n, VFeat *f, int with_rho) {
         }
     }
 
-    enum { WB = 16, WS = 1u << WB };
-    uint64_t *tab = calloc(WS, sizeof(uint64_t));
     size_t rep = 0, tot = 0;
-    if (tab) {
+    if (!with_rho) {
+        enum { WB_F = 13, WS_F = 1u << WB_F };
+        uint32_t stab[WS_F];
+        uint8_t used[WS_F];
+        memset(used, 0, sizeof(used));
         for (size_t i = 0; i + 4 <= k; i += 4) {
             uint32_t v; memcpy(&v, p + i, 4);
-            uint64_t key = ((uint64_t)v << 1) | 1u;
-            uint32_t h = (v * 2654435761u) >> (32 - WB);
+            uint32_t h = (v * 2654435761u) >> (32 - WB_F);
             for (int pr = 0; pr < 8; pr++) {
-                uint64_t *slot = &tab[(h + (uint32_t)pr) & (WS - 1)];
-                if (*slot == 0) { *slot = key; break; }
-                if (*slot == key) { rep++; break; }
+                uint32_t idx = (h + (uint32_t)pr) & (WS_F - 1);
+                if (!used[idx]) { used[idx] = 1; stab[idx] = v; break; }
+                if (stab[idx] == v) { rep++; break; }
             }
             tot++;
         }
-        free(tab);
+    } else {
+        enum { WB = 16, WS = 1u << WB };
+        uint64_t *tab = calloc(WS, sizeof(uint64_t));
+        if (tab) {
+            for (size_t i = 0; i + 4 <= k; i += 4) {
+                uint32_t v; memcpy(&v, p + i, 4);
+                uint64_t key = ((uint64_t)v << 1) | 1u;
+                uint32_t h = (v * 2654435761u) >> (32 - WB);
+                for (int pr = 0; pr < 8; pr++) {
+                    uint64_t *slot = &tab[(h + (uint32_t)pr) & (WS - 1)];
+                    if (*slot == 0) { *slot = key; break; }
+                    if (*slot == key) { rep++; break; }
+                }
+                tot++;
+            }
+            free(tab);
+        }
     }
     f->w = tot ? (double)rep / (double)tot : 0;
 
@@ -360,7 +499,7 @@ static void vfeat(const uint8_t *p, size_t n, VFeat *f, int with_rho) {
      * that are byte-identical (REF's territory); rsim = fraction whose mean
      * and slope are both close (BWT's territory: two different regions with
      * approximately the same f and k). */
-    {
+    if (with_rho) {
         enum { RG = 1024, RM = 64 };
         size_t nr = k / RG; if (nr > RM) nr = RM;
         if (nr >= 2) {
@@ -692,26 +831,69 @@ static void hcodes(const uint8_t lens[256],uint16_t code[256],uint8_t bits[256])
     for(int L=1;L<=15;L++){next[L]=(uint16_t)cur;cur=(cur+(uint32_t)cnt[L])<<1;if(cur>65535)cur=65535;}
     for(int i=0;i<256;i++){if(l2[i]){code[i]=next[l2[i]]++;bits[i]=l2[i];}else{code[i]=0;bits[i]=0;}}
 }
-static uint32_t h_enc(const uint8_t *d,size_t n,const uint8_t lens[256],const uint16_t code[256],const uint8_t bits[256],uint8_t *ob,size_t cap){
-    if(cap<264+n)return 0;
-    for(int i=0;i<256;i++)ob[i]=lens[i];
-    ob[256]=n&0xFF;ob[257]=(n>>8)&0xFF;ob[258]=(n>>16)&0xFF;ob[259]=n>>24;
-    uint8_t *bst=ob+264,*op=bst;uint64_t buf=0;int cnt=0;
-    /* 3-symbol unroll: max 3*15+7 = 52 bits, fits the 64-bit buffer */
-    size_t i=0;
-    for(;i+3<=n;i+=3){
-        int s0=d[i],s1=d[i+1],s2=d[i+2];
-        buf=(buf<<bits[s0])|code[s0];
-        buf=(buf<<bits[s1])|code[s1];
-        buf=(buf<<bits[s2])|code[s2];
-        cnt+=bits[s0]+bits[s1]+bits[s2];
-        while(cnt>=8){cnt-=8;*op++=(uint8_t)(buf>>cnt);buf&=((1ULL<<cnt)-1);}
+static uint32_t h_enc_raw(const uint8_t *d, size_t n,
+                          const uint16_t code[256], const uint8_t bits[256],
+                          uint8_t *op) {
+    uint8_t *bst = op;
+    uint64_t buf = 0;
+    int cnt = 0;
+    size_t i = 0;
+    /* 2-symbol unroll with 32-bit MSB flush: cnt <= 31 + 2*12 = 55 <= 64 */
+    for (; i + 2 <= n; i += 2) {
+        int s0 = d[i], s1 = d[i + 1];
+        int b0 = bits[s0], b1 = bits[s1];
+        buf = (buf << b0) | code[s0];
+        buf = (buf << b1) | code[s1];
+        cnt += b0 + b1;
+        if (cnt >= 32) {
+            cnt -= 32;
+            uint32_t w = __builtin_bswap32((uint32_t)(buf >> cnt));
+            memcpy(op, &w, 4);
+            op += 4;
+        }
     }
-    for(;i<n;i++){int s=d[i];buf=(buf<<bits[s])|code[s];cnt+=bits[s];
-        while(cnt>=8){cnt-=8;*op++=(uint8_t)(buf>>cnt);buf&=((1ULL<<cnt)-1);}}
-    if(cnt>0)*op++=(uint8_t)(buf<<(8-cnt));
-    uint32_t bsl=(uint32_t)(op-bst);ob[260]=bsl&0xFF;ob[261]=(bsl>>8)&0xFF;ob[262]=(bsl>>16)&0xFF;ob[263]=bsl>>24;
-    return (uint32_t)(op-ob);
+    for (; i < n; i++) {
+        int s = d[i];
+        buf = (buf << bits[s]) | code[s];
+        cnt += bits[s];
+        if (cnt >= 32) {
+            cnt -= 32;
+            uint32_t w = __builtin_bswap32((uint32_t)(buf >> cnt));
+            memcpy(op, &w, 4);
+            op += 4;
+        }
+    }
+    while (cnt >= 8) { cnt -= 8; *op++ = (uint8_t)(buf >> cnt); }
+    if (cnt > 0) *op++ = (uint8_t)(buf << (8 - cnt));
+    return (uint32_t)(op - bst);
+}
+
+#define HUFF4_MIN_N 4096
+static uint32_t h_enc(const uint8_t *d,size_t n,const uint8_t lens[256],const uint16_t code[256],const uint8_t bits[256],uint8_t *ob,size_t cap){
+    if(cap < 264 + n + 32) return 0;
+    memcpy(ob, lens, 256);
+    ob[256]=n&0xFF;ob[257]=(n>>8)&0xFF;ob[258]=(n>>16)&0xFF;ob[259]=(uint8_t)(n>>24);
+    uint8_t *bst = ob + 264;
+    if (n >= HUFF4_MIN_N) {
+        /* v9 4-stream interleaved Huffman: bit 31 of bsl marks 4-stream layout:
+         * [u32 l0][u32 l1][u32 l2][stream0][stream1][stream2][stream3]
+         * Shares the single 256-byte lens[] table (+12B overhead total). */
+        size_t q = n >> 2;
+        uint8_t *op = bst + 12;
+        uint32_t l0 = h_enc_raw(d,         q,         code, bits, op); op += l0;
+        uint32_t l1 = h_enc_raw(d + q,     q,         code, bits, op); op += l1;
+        uint32_t l2 = h_enc_raw(d + 2 * q, q,         code, bits, op); op += l2;
+        uint32_t l3 = h_enc_raw(d + 3 * q, n - 3 * q, code, bits, op); op += l3;
+        bst[0]=(uint8_t)l0; bst[1]=(uint8_t)(l0>>8); bst[2]=(uint8_t)(l0>>16); bst[3]=(uint8_t)(l0>>24);
+        bst[4]=(uint8_t)l1; bst[5]=(uint8_t)(l1>>8); bst[6]=(uint8_t)(l1>>16); bst[7]=(uint8_t)(l1>>24);
+        bst[8]=(uint8_t)l2; bst[9]=(uint8_t)(l2>>8); bst[10]=(uint8_t)(l2>>16); bst[11]=(uint8_t)(l2>>24);
+        uint32_t bsl = (12u + l0 + l1 + l2 + l3) | 0x80000000u;
+        ob[260]=(uint8_t)bsl; ob[261]=(uint8_t)(bsl>>8); ob[262]=(uint8_t)(bsl>>16); ob[263]=(uint8_t)(bsl>>24);
+        return (uint32_t)(op - ob);
+    }
+    uint32_t bsl = h_enc_raw(d, n, code, bits, bst);
+    ob[260]=(uint8_t)bsl; ob[261]=(uint8_t)(bsl>>8); ob[262]=(uint8_t)(bsl>>16); ob[263]=(uint8_t)(bsl>>24);
+    return 264u + bsl;
 }
 
 static int h_dec(const uint8_t **sp,const uint8_t *end,uint8_t *dst,size_t n);
@@ -794,7 +976,7 @@ int cpenc_compress_impl(const void *sv, size_t sl, void *dv, size_t *dl,
 typedef struct {
     const uint8_t *src; size_t sl; size_t n_seg; size_t seg_sz;
     SegEncJob *jobs; size_t next;
-    pthread_mutex_t mtx; int mo;
+    pthread_mutex_t mtx; int mo; int no_bwt; int no_lz;
 } SegPool;
 static void *seg_pool_worker(void *arg) {
     SegPool *p = arg;
@@ -810,7 +992,7 @@ static void *seg_pool_worker(void *arg) {
         size_t dl = j->cap;
         j->src = p->src + off; j->len = len; j->mo = p->mo;
         t_in_worker++;                 /* no nested pools */
-        j->rc = cpenc_compress_impl(j->src, j->len, j->out, &dl, j->mo, 0, 1);
+        j->rc = cpenc_compress_impl(j->src, j->len, j->out, &dl, j->mo, p->no_bwt, p->no_lz);
         t_in_worker--;
         j->outlen = dl;
     }
@@ -1096,59 +1278,66 @@ static size_t bitplane_plan(const uint8_t *gp, size_t gs, const size_t bcnt[8],
 /* Read-only longest-match search at position i (no hash insertion), so
  * the lazy step below can look one byte ahead without disturbing the
  * chain.  Same walk as the greedy loop it replaces. */
-static void ref_find(const uint8_t *s, size_t n, size_t i,
-                     const int32_t *head, const int32_t *chain,
-                     int *bestp, size_t *bestdp) {
+typedef struct { int32_t h0, h1; } RefSlot;
+static __thread RefSlot t_ref_ht[REF_HSZ];
+
+static inline void ref_find_slot(const uint8_t *s, size_t n, size_t i,
+                                 const RefSlot *ht, uint32_t hh,
+                                 int *bestp, size_t *bestdp) {
     int best = 0; size_t bestd = 0;
-    if (i + REF_MINM <= n) {
-        int32_t c = head[ref_h4(s + i)]; int tries = 0;
-        while (c >= 0 && tries < REF_MAXTRY) {
+    if (__builtin_expect(i + REF_MINM <= n, 1)) {
+        uint32_t iv; memcpy(&iv, s + i, 4);
+        RefSlot sl = ht[hh];
+        int32_t cands[2] = { sl.h0, sl.h1 };
+        for (int tries = 0; tries < 2; tries++) {
+            int32_t c = cands[tries];
+            if (c < 0) break;
             size_t cd = i - (size_t)c;
-            if (cd && s[c] == s[i] && s[c+1] == s[i+1] &&
-                s[c+2] == s[i+2] && s[c+3] == s[i+3]) {
-                if (best && i + best < n && s[c + best] != s[i + best]) {
-                    c = chain[c & REF_HMASK]; tries++; continue;
+            uint32_t cv; memcpy(&cv, s + c, 4);
+            if (cd && cv == iv) {
+                if (best && i + (size_t)best < n && s[c + best] != s[i + best]) continue;
+                size_t L = 4;
+                while (i + L + 8 <= n) {
+                    uint64_t a, b;
+                    memcpy(&a, s + c + L, 8); memcpy(&b, s + i + L, 8);
+                    uint64_t diff = a ^ b;
+                    if (diff) { L += (size_t)(__builtin_ctzll(diff) >> 3); goto done_ext; }
+                    L += 8;
                 }
-                size_t L = 0;
                 while (i + L < n && s[c + L] == s[i + L]) L++;
+            done_ext:
                 if ((int)L > best) { best = (int)L; bestd = cd; }
             }
-            c = chain[c & REF_HMASK]; tries++;
         }
     }
     *bestp = best; *bestdp = bestd;
 }
+
 static size_t ref_encode(const uint8_t *s, size_t n, uint8_t *t, size_t cap) {
     if (n < 256) return 0;
-    int32_t *head = malloc(REF_HSZ * sizeof(int32_t));
-    int32_t *chain = malloc(REF_HSZ * sizeof(int32_t));
-    if (!head || !chain) { free(head); free(chain); return 0; }
-    for (uint32_t k = 0; k < REF_HSZ; k++) head[k] = -1;
-    size_t ti = 0, i = 0, lit0 = 0;
+    RefSlot *ht = t_ref_ht;
+    memset(ht, 0xFF, REF_HSZ * sizeof(RefSlot));
+    size_t ti = 0, i = 0, lit0 = 0, miss = 0;
     int fail = 0;
     while (i < n && !fail) {
         int best = 0; size_t bestd = 0;
-        ref_find(s, n, i, head, chain, &best, &bestd);
-        if (REF_LAZY && best >= REF_MINM && i + 1 < n) {
-            /* Lazy step: if a strictly longer match starts at i+1, a
-             * literal here and that match there is cheaper overall. */
+        uint32_t hh = (i + REF_MINM <= n) ? ref_h4(s + i) : 0;
+        ref_find_slot(s, n, i, ht, hh, &best, &bestd);
+        if (REF_LAZY && best >= REF_MINM && best < 8 && i + 1 + REF_MINM <= n) {
             int best2 = 0; size_t bestd2 = 0;
-            ref_find(s, n, i + 1, head, chain, &best2, &bestd2);
+            uint32_t hh2 = ref_h4(s + i + 1);
+            ref_find_slot(s, n, i + 1, ht, hh2, &best2, &bestd2);
             if (best2 > best) {
-                if (i + REF_MINM <= n) {
-                    uint32_t hh = ref_h4(s + i);
-                    chain[i & REF_HMASK] = head[hh];
-                    head[hh] = (int32_t)i;
-                }
+                ht[hh].h1 = ht[hh].h0;
+                ht[hh].h0 = (int32_t)i;
                 i++;
                 continue;
             }
         }
         if (best >= REF_MINM) {
-            /* extend the base with a few mismatches -> base + patches */
             size_t alen = 0; int ane = 0;
             uint32_t aeoff[REF_MAXMIS]; uint8_t aeval[REF_MAXMIS];
-            if (bestd) {
+            if (bestd && best >= 16) {
                 size_t c = i - bestd, k = 0, lastgood = 0; int ne = 0;
                 while (i + k < n && c + k < i) {
                     if (s[i + k] == s[c + k]) { k++; lastgood = k; }
@@ -1157,8 +1346,7 @@ static size_t ref_encode(const uint8_t *s, size_t n, uint8_t *t, size_t cap) {
                         aeoff[ne] = (uint32_t)k; aeval[ne] = s[i + k]; ne++; k++;
                     }
                 }
-                while (ne > 0 && aeoff[ne - 1] >= lastgood) ne--;   /* trailing
-                    * mismatches would be literals anyway — drop them */
+                while (ne > 0 && aeoff[ne - 1] >= lastgood) ne--;
                 if (lastgood >= REF_APPMIN && (size_t)ne * REF_APPDIV < lastgood) {
                     alen = lastgood; ane = ne;
                 }
@@ -1197,22 +1385,30 @@ static size_t ref_encode(const uint8_t *s, size_t n, uint8_t *t, size_t cap) {
                 ti += (size_t)leb_put(t + ti, (uint32_t)best);
                 ti += (size_t)leb_put(t + ti, (uint32_t)bestd);
             }
-            for (size_t k = 0; k < mlen; k++) {
-                size_t p = i + k;
-                if (p + REF_MINM <= n) {
-                    uint32_t hh = ref_h4(s + p);
-                    chain[p & REF_HMASK] = head[hh];
-                    head[hh] = (int32_t)p;
+            /* Insert match start + sampled interior points (avoids 32 inserts on short matches) */
+            ht[hh].h1 = ht[hh].h0;
+            ht[hh].h0 = (int32_t)i;
+            if (mlen > 4) {
+                size_t step = (mlen > 16) ? (mlen >> 2) : 2;
+                for (size_t k = step; k < mlen; k += step) {
+                    size_t p = i + k;
+                    if (p + REF_MINM <= n) {
+                        uint32_t hp = ref_h4(s + p);
+                        ht[hp].h1 = ht[hp].h0;
+                        ht[hp].h0 = (int32_t)p;
+                    }
                 }
             }
-            i += mlen; lit0 = i;
+            i += mlen; lit0 = i; miss = 0;
         } else {
             if (i + REF_MINM <= n) {
-                uint32_t hh = ref_h4(s + i);
-                chain[i & REF_HMASK] = head[hh];
-                head[hh] = (int32_t)i;
+                ht[hh].h1 = ht[hh].h0;
+                ht[hh].h0 = (int32_t)i;
             }
-            i++;
+            miss++;
+            size_t adv = 1 + (miss >> 4);
+            if (adv > 16) adv = 16;
+            i += adv;
         }
     }
     if (!fail) {
@@ -1226,26 +1422,129 @@ static size_t ref_encode(const uint8_t *s, size_t n, uint8_t *t, size_t cap) {
             }
         }
     }
-    free(head); free(chain);
     return fail ? 0 : ti;
 }
+/* Ultra-fast L1-resident LZ encoder for <=16 KiB random-access pages (zswap/swap).
+ * Uses an 8 KiB stack hash table (4096 x int16_t) instead of 512 KiB, emitting
+ * the exact standard CPENC_STRIDE_REF v1 token stream (zero format change). */
+static size_t ref_encode_small(const uint8_t *s, size_t n, uint8_t *t, size_t cap) {
+    if (n < 64 || n > 16384) return 0;
+    int16_t ht[4096];
+    memset(ht, 0xFF, sizeof(ht));
+    size_t ti = 0, i = 0, lit0 = 0, miss = 0;
+    while (i + 4 <= n) {
+        uint32_t iv; memcpy(&iv, s + i, 4);
+        uint32_t hh = (iv * 2654435761u) >> 20;
+        int16_t c = ht[hh];
+        ht[hh] = (int16_t)i;
+        if (c >= 0) {
+            size_t cu = (size_t)c;
+            uint32_t cv; memcpy(&cv, s + cu, 4);
+            if (cv == iv && i > cu) {
+                size_t L = 4;
+                while (i + L + 8 <= n) {
+                    uint64_t a, b;
+                    memcpy(&a, s + cu + L, 8); memcpy(&b, s + i + L, 8);
+                    uint64_t diff = a ^ b;
+                    if (diff) { L += (size_t)(__builtin_ctzll(diff) >> 3); goto sm_done; }
+                    L += 8;
+                }
+                while (i + L < n && s[cu + L] == s[i + L]) L++;
+            sm_done:;
+                size_t dist = i - cu;
+                size_t ll = i - lit0;
+                if (ll) {
+                    if (ti + 1 + 3 + ll > cap) return 0;
+                    t[ti++] = 0;
+                    if (ll < 128) t[ti++] = (uint8_t)ll;
+                    else ti += (size_t)leb_put(t + ti, (uint32_t)ll);
+                    memcpy(t + ti, s + lit0, ll); ti += ll;
+                }
+                if (ti + 1 + 6 > cap) return 0;
+                t[ti++] = 1;
+                if (L < 128) t[ti++] = (uint8_t)L;
+                else ti += (size_t)leb_put(t + ti, (uint32_t)L);
+                if (dist < 128) t[ti++] = (uint8_t)dist;
+                else ti += (size_t)leb_put(t + ti, (uint32_t)dist);
+                /* Insert one interior anchor on longer matches */
+                if (L >= 8 && i + (L >> 1) + 4 <= n) {
+                    size_t p = i + (L >> 1);
+                    uint32_t pv; memcpy(&pv, s + p, 4);
+                    ht[(pv * 2654435761u) >> 20] = (int16_t)p;
+                }
+                i += L; lit0 = i; miss = 0;
+                continue;
+            }
+        }
+        miss++;
+        i += 1 + (miss >> 5);
+    }
+    size_t ll = n - lit0;
+    if (ll) {
+        if (ti + 1 + 3 + ll > cap) return 0;
+        t[ti++] = 0;
+        if (ll < 128) t[ti++] = (uint8_t)ll;
+        else ti += (size_t)leb_put(t + ti, (uint32_t)ll);
+        memcpy(t + ti, s + lit0, ll); ti += ll;
+    }
+    return ti;
+}
+
 static int ref_decode(const uint8_t *t, size_t tn, uint8_t *out, size_t outn) {
     size_t ti = 0, o = 0;
     while (ti < tn) {
         uint8_t tag = t[ti++];
-        uint32_t len = 0; int sh = 0;
-        for (;;) {
-            if (ti >= tn || sh > 28) return -1;
-            uint8_t b = t[ti++];
-            len |= (uint32_t)(b & 0x7F) << sh;
-            if (!(b & 0x80)) break;
-            sh += 7;
+        if (__builtin_expect(ti >= tn, 0)) return -1;
+        uint32_t len = t[ti++];
+        if (__builtin_expect(len & 0x80, 0)) {
+            len &= 0x7F; int sh = 7;
+            for (;;) {
+                if (ti >= tn || sh > 28) return -1;
+                uint8_t b = t[ti++];
+                len |= (uint32_t)(b & 0x7F) << sh;
+                if (!(b & 0x80)) break;
+                sh += 7;
+            }
         }
         if (tag == 0) {
-            if (ti + len > tn || o + len > outn) return -1;
-            memcpy(out + o, t + ti, len); o += len; ti += len;
-        } else if (tag == 1 || tag == 2) {
-            uint32_t dist = 0; sh = 0;
+            if (__builtin_expect(ti + len > tn || o + len > outn, 0)) return -1;
+            if (__builtin_expect(len <= 16 && ti + 16 <= tn && o + 16 <= outn, 1))
+                memcpy(out + o, t + ti, 16);
+            else
+                memcpy(out + o, t + ti, len);
+            o += len; ti += len;
+        } else if (__builtin_expect(tag == 1, 1)) {
+            if (__builtin_expect(ti >= tn, 0)) return -1;
+            uint32_t dist = t[ti++];
+            if (__builtin_expect(dist & 0x80, 0)) {
+                dist &= 0x7F; int sh = 7;
+                for (;;) {
+                    if (ti >= tn || sh > 28) return -1;
+                    uint8_t b = t[ti++];
+                    dist |= (uint32_t)(b & 0x7F) << sh;
+                    if (!(b & 0x80)) break;
+                    sh += 7;
+                }
+            }
+            if (__builtin_expect(!dist || dist > o || o + len > outn, 0)) return -1;
+            const uint8_t *srcm = out + o - dist;
+            uint8_t *dstm = out + o;
+            if (__builtin_expect(dist >= 16 && len <= 16 && o + 16 <= outn, 1)) {
+                memcpy(dstm, srcm, 16);
+            } else if (dist >= len) {
+                memcpy(dstm, srcm, len);
+            } else if (dist >= 8) {
+                uint32_t k = 0;
+                for (; k + 8 <= len; k += 8) memcpy(dstm + k, srcm + k, 8);
+                for (; k < len; k++) dstm[k] = srcm[k];
+            } else if (dist == 1) {
+                memset(dstm, srcm[0], len);
+            } else {
+                for (uint32_t k = 0; k < len; k++) dstm[k] = srcm[k];
+            }
+            o += len;
+        } else if (tag == 2) {
+            uint32_t dist = 0; int sh = 0;
             for (;;) {
                 if (ti >= tn || sh > 28) return -1;
                 uint8_t b = t[ti++];
@@ -1254,67 +1553,42 @@ static int ref_decode(const uint8_t *t, size_t tn, uint8_t *out, size_t outn) {
                 sh += 7;
             }
             if (!dist || dist > o || o + len > outn) return -1;
-            for (uint32_t k = 0; k < len; k++) out[o + k] = out[o + k - dist];
-            if (tag == 2) {
-                uint32_t nex = 0; sh = 0;
+            if (dist >= len) memcpy(out + o, out + o - dist, len);
+            else for (uint32_t k = 0; k < len; k++) out[o + k] = out[o + k - dist];
+            uint32_t nex = 0; sh = 0;
+            for (;;) {
+                if (ti >= tn || sh > 28) return -1;
+                uint8_t b = t[ti++];
+                nex |= (uint32_t)(b & 0x7F) << sh;
+                if (!(b & 0x80)) break;
+                sh += 7;
+            }
+            uint32_t prev = 0;
+            for (uint32_t e = 0; e < nex; e++) {
+                uint32_t gap = 0; sh = 0;
                 for (;;) {
                     if (ti >= tn || sh > 28) return -1;
                     uint8_t b = t[ti++];
-                    nex |= (uint32_t)(b & 0x7F) << sh;
+                    gap |= (uint32_t)(b & 0x7F) << sh;
                     if (!(b & 0x80)) break;
                     sh += 7;
                 }
-                uint32_t prev = 0;
-                for (uint32_t e = 0; e < nex; e++) {
-                    uint32_t gap = 0; sh = 0;
-                    for (;;) {
-                        if (ti >= tn || sh > 28) return -1;
-                        uint8_t b = t[ti++];
-                        gap |= (uint32_t)(b & 0x7F) << sh;
-                        if (!(b & 0x80)) break;
-                        sh += 7;
-                    }
-                    prev += gap;
-                    if (prev >= len || ti >= tn) return -1;
-                    out[o + prev] = t[ti++];
-                }
+                prev += gap;
+                if (prev >= len || ti >= tn) return -1;
+                out[o + prev] = t[ti++];
             }
             o += len;
         } else return -1;
     }
-    return (o == outn) ? 0 : -1;
+    return o == outn ? 0 : -1;
 }
 
-int cpenc_compress_impl(const void *sv, size_t sl, void *dv, size_t *dl,
-                        int mo, int no_bwt, int no_lz);
-
-
-/* ─── reference layer v2: columnar sub-streams ──────────────────
- * The v1 token stream interleaves [tag][len][dist][...] and is then
- * handed to the generic compressor as ONE block, so several very
- * different statistics — the near-constant tag column, the small
- * match lengths, the wide distances, the literal text — all share a
- * single stride/order/Huffman choice.  Regrouping them into
- * homogeneous columns and compressing each with its own model is a
- * large win on source-like text: measured 2.27x -> 3.5x on 152KB of
- * C.  Distances split into a fixed u16 low half plus a varint high
- * half: the near-uniform 16-bit values let the compressor's stride
- * detection model the two byte planes separately, while a mixed-length
- * varint stream defeats that (23021 -> 21520 bytes on the corpus); the
- * high half is almost always 0, so it costs a few hundred bytes.
- * The matcher (ref_encode) is untouched; only the serialization
- * changes, and the decoder rebuilds the v1 stream so ref_decode stays
- * as it is.  v1 streams (stride CPENC_STRIDE_REF) still decode.
- * Layout: [u32 tn][u32 complen[6]][u32 uncomplen[6]][6 x cpenc block];
- * columns: tags, lens, dist-lo, dist-hi, exceptions, literals. */
 #define REF2_NSUB 6
 #define REF2_HDR  (4 + 8 * REF2_NSUB)
-/* Split the v1 token stream into 6 columns laid out contiguously in
- * col[] (or, if col is NULL, only compute the per-column lengths).
- * Returns the total columnar size. */
 static size_t ref_split2(const uint8_t *tok, size_t tn, uint8_t *col,
                          size_t plen[REF2_NSUB]) {
     size_t nt = 0, nl = 0, ndl = 0, ndh = 0, ne = 0, nx = 0, ti = 0;
+    if (!col) {
     while (ti < tn) {                                  /* pass 1: sizes */
         uint8_t tag = tok[ti++]; nt++;
         uint32_t len = 0; int sh = 0;
@@ -1337,7 +1611,7 @@ static size_t ref_split2(const uint8_t *tok, size_t tn, uint8_t *col,
             uint32_t dh = dist >> 16;                  /* dist high bits */
             do { ndh++; dh >>= 7; } while (dh);
             if (tag == 2) {
-                uint32_t nex = 0; sh = 0;
+                uint32_t nex = 0; int sh = 0;
                 while (1) {
                     uint8_t b = tok[ti++]; ne++;
                     nex |= (uint32_t)(b & 0x7F) << sh;
@@ -1352,7 +1626,9 @@ static size_t ref_split2(const uint8_t *tok, size_t tn, uint8_t *col,
         }
     }
     plen[0] = nt; plen[1] = nl; plen[2] = ndl; plen[3] = ndh; plen[4] = ne; plen[5] = nx;
-    if (!col) return nt + nl + ndl + ndh + ne + nx;
+    return nt + nl + ndl + ndh + ne + nx;
+    }
+    nt = plen[0]; nl = plen[1]; ndl = plen[2]; ndh = plen[3]; ne = plen[4]; nx = plen[5];
     uint8_t *ct = col, *cl = col + nt, *cdl = col + nt + nl,
             *cdh = col + nt + nl + ndl, *ce = col + nt + nl + ndl + ndh,
             *cx = col + nt + nl + ndl + ndh + ne;
@@ -1380,7 +1656,7 @@ static size_t ref_split2(const uint8_t *tok, size_t tn, uint8_t *col,
             uint32_t dh = dist >> 16;
             do { uint8_t b = dh & 0x7F; dh >>= 7; if (dh) b |= 0x80; cdh[q4++] = b; } while (dh);
             if (tag == 2) {
-                uint32_t nex = 0; sh = 0;
+                uint32_t nex = 0; int sh = 0;
                 while (1) {
                     uint8_t b = tok[ti++];
                     ce[q5++] = b;
@@ -1413,7 +1689,7 @@ static size_t ref_pack2(const uint8_t *tok, size_t tn, uint8_t *out, size_t cap,
         uint8_t *bb = malloc(bc);
         if (!bb) { ok = 0; break; }
         size_t cl = bc;
-        if (cpenc_compress_impl(col + off[i], plen[i], bb, &cl, mo, 1, 1)) {
+        if (cpenc_compress_impl(col + off[i], plen[i], bb, &cl, 0, 1, 1)) {
             free(bb); ok = 0; break;
         }
         blk[i] = bb; blen[i] = cl;
@@ -1433,97 +1709,502 @@ static size_t ref_pack2(const uint8_t *tok, size_t tn, uint8_t *out, size_t cap,
     free(col);
     return ok ? tot : 0;
 }
-/* Rebuild the v1 token stream (exactly tn bytes) from a packed payload.
- * Returns 0 on success. */
-static int ref_unpack2(const uint8_t *pl, size_t pln, uint8_t *tok, size_t tn) {
+
+/* Single-pass L2-resident 1-probe LZ encoder that emits directly into the 6
+ * REF2 columns (zero interleaved tok buffer, zero ref_split2 double pass).
+ * Produces a 100% standard CPENC_STRIDE_REF2 bitstream. */
+static __thread int32_t t_ref_ht1[16384];
+
+/* Zero-recursion direct sub-column encoder: skips lag/stride/delta/bitplane/dom
+ * competition completely and emits a standard v8 stride=1 or RAW block + CRC32. */
+static uint32_t h_enc_seg(const uint8_t *d, size_t n, uint8_t *ob, size_t cap);
+static int huff_segmented(size_t n);
+static size_t huff_size_exact(const uint8_t *p, size_t n, const uint32_t fq[256]);
+static int ref_emit_subcol(const uint8_t *s, size_t n, uint8_t *d, size_t *dl, int col_id) {
+    if (*dl < CPENC_HEADER_SIZE + 8) return -1;
+    if (n == 0) {
+        memset(d, 0, CPENC_HEADER_SIZE);
+        hdr_put(d, CPENC_STRIDE_RAW, 0, 4);
+        st32le(d + CPENC_HEADER_SIZE, cpenc_crc32(s, 0));
+        *dl = CPENC_HEADER_SIZE + 4;
+        return 0;
+    }
+    if (n < 64) {
+        if (*dl < CPENC_HEADER_SIZE + 1 + n + 4) return -1;
+        hdr_put(d, CPENC_STRIDE_RAW, (uint32_t)n, (uint32_t)(1 + n + 4));
+        d[CPENC_HEADER_SIZE] = CPENC_LAG_NONE;
+        memcpy(d + CPENC_HEADER_SIZE + 1, s, n);
+        st32le(d + CPENC_HEADER_SIZE + 1 + n, cpenc_crc32(s, n));
+        *dl = CPENC_HEADER_SIZE + 1 + n + 4;
+        return 0;
+    }
+    /* cdl (col 2, low 16-bit offsets) is often near-uniform; quick 2KB entropy check */
+    if (col_id == 2 && n >= 2048 && ent(s, 2048) > 7.45) {
+        if (*dl < CPENC_HEADER_SIZE + 1 + n + 4) return -1;
+        hdr_put(d, CPENC_STRIDE_RAW, (uint32_t)n, (uint32_t)(1 + n + 4));
+        d[CPENC_HEADER_SIZE] = CPENC_LAG_NONE;
+        memcpy(d + CPENC_HEADER_SIZE + 1, s, n);
+        st32le(d + CPENC_HEADER_SIZE + 1 + n, cpenc_crc32(s, n));
+        *dl = CPENC_HEADER_SIZE + 1 + n + 4;
+        return 0;
+    }
+    uint32_t fq[256];
+    freq256(s, n, fq);
+    int nz = 0;
+    for (int i = 0; i < 256; i++) if (fq[i]) nz++;
+
+    uint8_t *out = d + CPENC_HEADER_SIZE;
+    uint8_t *edd = d + *dl - 4;
+    if (out + 2 >= edd) return -1;
+    *out++ = CPENC_LAG_NONE;
+    *out++ = 0; /* order 0 */
+
+    if (nz <= 1) {
+        uint8_t val = 0;
+        for (int i = 0; i < 256; i++) if (fq[i]) { val = (uint8_t)i; break; }
+        if (out + 7 > edd) return -1;
+        *out++ = 0; /* tag 0: constant */
+        *out++ = (uint8_t)(n); *out++ = (uint8_t)(n >> 8);
+        *out++ = (uint8_t)(n >> 16); *out++ = (uint8_t)(n >> 24);
+        *out++ = val;
+        *out++ = 0;
+    } else if (col_id == 0 && nz <= 2) {
+        /* ct (col 0) is binary (0/1): direct 1-bit LUT pack, zero Huffman needed */
+        int bits = 1;
+        uint8_t lut[2] = {0, 0}, rev[256] = {0};
+        int li = 0;
+        for (int i = 0; i < 256 && li < nz; i++) if (fq[i]) { lut[li] = (uint8_t)i; rev[i] = (uint8_t)li; li++; }
+        size_t need = 1 + 6 + (size_t)nz + (n + 7) / 8 + 1;
+        if ((size_t)(edd - out) < need) return -1;
+        *out++ = 1; /* tag 1: LUT */
+        *out++ = (uint8_t)(n); *out++ = (uint8_t)(n >> 8);
+        *out++ = (uint8_t)(n >> 16); *out++ = (uint8_t)(n >> 24);
+        *out++ = (uint8_t)(nz - 1);
+        for (int i = 0; i < nz; i++) *out++ = lut[i];
+        uint64_t enc_buf = 0; int enc_bc = 0;
+        for (size_t i = 0; i < n; i++) {
+            enc_buf |= (uint64_t)rev[s[i]] << enc_bc;
+            enc_bc += bits;
+            if (enc_bc >= 8) { *out++ = (uint8_t)(enc_buf & 0xFF); enc_buf >>= 8; enc_bc -= 8; }
+        }
+        if (enc_bc > 0) *out++ = (uint8_t)(enc_buf & 0xFF);
+    } else {
+        size_t sz_h = huff_size_exact(s, n, fq);
+        if (sz_h < 4 + n) {
+            if (out + 1 >= edd) return -1;
+            *out++ = 2; /* tag 2: Huffman */
+            uint32_t used;
+            if (huff_segmented(n)) {
+                used = h_enc_seg(s, n, out, (size_t)(edd - out));
+            } else {
+                uint8_t lens[256]; uint16_t code[256]; uint8_t bits[256];
+                hlens(fq, lens); hcodes(lens, code, bits);
+                used = h_enc(s, n, lens, code, bits, out, (size_t)(edd - out));
+            }
+            if (used == 0 || (size_t)(edd - out) < used) return -1;
+            out += used;
+        } else {
+            if ((size_t)(edd - out) < 5 + n) return -1;
+            *out++ = 3; /* tag 3: RAW group */
+            *out++ = (uint8_t)(n); *out++ = (uint8_t)(n >> 8);
+            *out++ = (uint8_t)(n >> 16); *out++ = (uint8_t)(n >> 24);
+            memcpy(out, s, n);
+            out += n;
+        }
+    }
+    uint32_t pl_len = (uint32_t)(out - (d + CPENC_HEADER_SIZE));
+    hdr_put(d, 1, (uint32_t)n, pl_len + 4);
+    st32le(out, cpenc_crc32(s, n));
+    *dl = CPENC_HEADER_SIZE + (size_t)pl_len + 4;
+    return 0;
+}
+
+static __thread uint8_t *t_fast_slab = NULL;
+static __thread size_t   t_fast_slab_cap = 0;
+static uint8_t *fast_slab_get(size_t need) {
+    if (need <= t_fast_slab_cap && t_fast_slab) return t_fast_slab;
+    size_t ncap = need < (2u << 20) ? (2u << 20) : need;
+    uint8_t *p = realloc(t_fast_slab, ncap);
+    if (!p) return NULL;
+    t_fast_slab = p;
+    t_fast_slab_cap = ncap;
+    return p;
+}
+
+static size_t ref_pack2_cols(uint8_t *cols[REF2_NSUB], const size_t plen[REF2_NSUB],
+                             size_t tn, uint8_t *out, size_t cap) {
+    if (tn < 16 || cap < REF2_HDR) return 0;
+    size_t blen[REF2_NSUB] = {0};
+    size_t w = REF2_HDR;
+    for (int i = 0; i < REF2_NSUB; i++) {
+        if (w >= cap) return 0;
+        size_t cl = cap - w;
+        if (ref_emit_subcol(cols[i], plen[i], out + w, &cl, i)) return 0;
+        blen[i] = cl;
+        w += cl;
+    }
+    out[0]=(uint8_t)tn; out[1]=(uint8_t)(tn>>8); out[2]=(uint8_t)(tn>>16); out[3]=(uint8_t)(tn>>24);
+    for (int i = 0; i < REF2_NSUB; i++) {
+        uint32_t c = (uint32_t)blen[i], u = (uint32_t)plen[i];
+        out[4+4*i+0]=(uint8_t)c; out[4+4*i+1]=(uint8_t)(c>>8); out[4+4*i+2]=(uint8_t)(c>>16); out[4+4*i+3]=(uint8_t)(c>>24);
+        out[28+4*i+0]=(uint8_t)u; out[28+4*i+1]=(uint8_t)(u>>8); out[28+4*i+2]=(uint8_t)(u>>16); out[28+4*i+3]=(uint8_t)(u>>24);
+    }
+    return w;
+}
+
+static size_t ref_try_fast2(const uint8_t *s, size_t sl, uint8_t *d, size_t cap,
+                            size_t base_len) {
+    if (sl < 4096) return 0;
+    size_t max_tok = sl / 2 + 32;
+    size_t cap_ct  = max_tok;
+    size_t cap_cl  = max_tok + sl / 64 + 64;
+    size_t cap_cdl = (sl / 4 + 16) * 2;
+    size_t cap_cdh = (sl / 4 + 16) * 3;
+    size_t cap_cx  = sl + 32;
+    size_t cap_pl  = sl + sl / 8 + 4096;
+    uint8_t *slab = fast_slab_get(cap_ct + cap_cl + cap_cdl + cap_cdh + cap_cx + cap_pl);
+    if (!slab) return 0;
+    uint8_t *ct  = slab;
+    uint8_t *cl  = ct + cap_ct;
+    uint8_t *cdl = cl + cap_cl;
+    uint8_t *cdh = cdl + cap_cdl;
+    uint8_t *cx  = cdh + cap_cdh;
+    uint8_t *pl  = cx + cap_cx;
+
+    int32_t *ht = t_ref_ht1;
+    memset(ht, 0xFF, sizeof(t_ref_ht1));
+    size_t q1 = 0, q2 = 0, q3 = 0, q4 = 0, q6 = 0;
+    size_t i = 0, lit0 = 0, miss = 0;
+    const size_t limit = sl - 4;
+    while (i <= limit) {
+        uint32_t iv; memcpy(&iv, s + i, 4);
+        uint32_t hh = (iv * 2654435761u) >> 18;
+        int32_t c = ht[hh];
+        ht[hh] = (int32_t)i;
+        if (c >= 0) {
+            uint32_t cv; memcpy(&cv, s + c, 4);
+            if (cv == iv && (size_t)c < i) {
+                size_t dist = i - (size_t)c;
+                size_t L = 4;
+                while (i + L + 8 <= sl) {
+                    uint64_t a, b;
+                    memcpy(&a, s + c + L, 8); memcpy(&b, s + i + L, 8);
+                    uint64_t diff = a ^ b;
+                    if (diff) { L += (size_t)(__builtin_ctzll(diff) >> 3); goto done_ext_f; }
+                    L += 8;
+                }
+                while (i + L < sl && s[c + L] == s[i + L]) L++;
+            done_ext_f:;
+                size_t ll = i - lit0;
+                if (ll) {
+                    ct[q1++] = 0;
+                    if (__builtin_expect(ll < 128, 1)) cl[q2++] = (uint8_t)ll;
+                    else q2 += (size_t)leb_put(cl + q2, (uint32_t)ll);
+                    memcpy(cx + q6, s + lit0, ll); q6 += ll;
+                }
+                ct[q1++] = 1;
+                if (__builtin_expect(L < 128, 1)) cl[q2++] = (uint8_t)L;
+                else q2 += (size_t)leb_put(cl + q2, (uint32_t)L);
+                cdl[q3++] = (uint8_t)dist;
+                cdl[q3++] = (uint8_t)(dist >> 8);
+                uint32_t dh = (uint32_t)(dist >> 16);
+                if (__builtin_expect(dh < 128, 1)) cdh[q4++] = (uint8_t)dh;
+                else {
+                    do { uint8_t b = (uint8_t)(dh & 0x7F); dh >>= 7; if (dh) b |= 0x80; cdh[q4++] = b; } while (dh);
+                }
+                i += L;
+                if (L >= 8 && i - 2 <= limit) {
+                    uint32_t tv; memcpy(&tv, s + i - 2, 4);
+                    ht[(tv * 2654435761u) >> 18] = (int32_t)(i - 2);
+                }
+                lit0 = i;
+                miss = 0;
+                continue;
+            }
+        }
+        miss++;
+        size_t adv = 1 + (miss >> 4);
+        if (adv > 16) adv = 16;
+        i += adv;
+    }
+    if (lit0 < sl) {
+        size_t ll = sl - lit0;
+        ct[q1++] = 0;
+        if (ll < 128) cl[q2++] = (uint8_t)ll;
+        else q2 += (size_t)leb_put(cl + q2, (uint32_t)ll);
+        memcpy(cx + q6, s + lit0, ll); q6 += ll;
+    }
+
+    size_t tn_est = q1 + q2 + q3 + q4 + q6;
+    /* Bail out only when no matches were found; uncompressed column sum tn_est
+     * can exceed sl (e.g. ELF) while compressed REF2 is still ~1.6x smaller. */
+    if (q3 == 0 || tn_est < 16 || cap <= CPENC_HEADER_SIZE) {
+        return 0;
+    }
+
+    /* For very sparse/tiny token streams (logs, highly repetitive text),
+     * serialize the already-found tokens directly into v1 (0xFB) without
+     * re-scanning via ref_encode, avoiding REF2's ~150B column header overhead. */
+    if (tn_est < 4096) {
+        uint8_t tok_buf[8192];
+        size_t tp = 0, p2 = 0, p3 = 0, p4 = 0, p6 = 0;
+        int ok_v1 = 1;
+        for (size_t k = 0; k < q1; k++) {
+            uint8_t tag = ct[k];
+            uint32_t len = cl[p2++];
+            if (len & 0x80) {
+                len &= 0x7F; int sh = 7;
+                for (;;) { uint8_t b = cl[p2++]; len |= (uint32_t)(b & 0x7F) << sh; if (!(b & 0x80)) break; sh += 7; }
+            }
+            if (tp + 16 + (tag == 0 ? len : 0) > sizeof(tok_buf)) { ok_v1 = 0; break; }
+            tok_buf[tp++] = tag;
+            tp += (size_t)leb_put(tok_buf + tp, len);
+            if (tag == 0) {
+                memcpy(tok_buf + tp, cx + p6, len); tp += len; p6 += len;
+            } else {
+                uint32_t dl2 = (uint32_t)cdl[p3] | ((uint32_t)cdl[p3 + 1] << 8); p3 += 2;
+                uint32_t dh2 = cdh[p4++];
+                if (dh2 & 0x80) {
+                    dh2 &= 0x7F; int sh = 7;
+                    for (;;) { uint8_t b = cdh[p4++]; dh2 |= (uint32_t)(b & 0x7F) << sh; if (!(b & 0x80)) break; sh += 7; }
+                }
+                uint32_t dist = dl2 | (dh2 << 16);
+                tp += (size_t)leb_put(tok_buf + tp, dist);
+            }
+        }
+        if (ok_v1 && tp > 0 && tp < sl) {
+            size_t cl1 = cap_pl;
+            if (cpenc_compress_impl(tok_buf, tp, pl, &cl1, 2, 1, 1) == 0) {
+                size_t tot = CPENC_HEADER_SIZE + cl1;
+                if (tot < base_len && tot <= cap) {
+                    hdr_put((uint8_t *)d, CPENC_STRIDE_REF, (uint32_t)sl, (uint32_t)cl1);
+                    memcpy(d + CPENC_HEADER_SIZE, pl, cl1);
+                    return tot;
+                }
+            }
+        }
+    }
+
+    uint8_t *cols[REF2_NSUB] = { ct, cl, cdl, cdh, ct, cx };
+    size_t plen[REF2_NSUB]   = { q1, q2, q3, q4, 0, q6 };
+    size_t pn = ref_pack2_cols(cols, plen, tn_est, pl, cap_pl);
+    if (pn) {
+        size_t tot = CPENC_HEADER_SIZE + pn;
+        if (tot < base_len && tot <= cap) {
+            hdr_put((uint8_t *)d, CPENC_STRIDE_REF2, (uint32_t)sl, (uint32_t)pn);
+            memcpy(d + CPENC_HEADER_SIZE, pl, pn);
+            return tot;
+        }
+    }
+    return 0;
+}
+static int ref_decode2(const uint8_t *pl, size_t pln, size_t tn, uint8_t *out, size_t outn) {
     if (pln < REF2_HDR) return -1;
     uint32_t cl[REF2_NSUB], ul[REF2_NSUB];
+    size_t tot_u = 0;
     for (int i = 0; i < REF2_NSUB; i++) {
-        cl[i] = (uint32_t)pl[4+4*i] | ((uint32_t)pl[4+4*i+1]<<8) | ((uint32_t)pl[4+4*i+2]<<16) | ((uint32_t)pl[4+4*i+3]<<24);
-        ul[i] = (uint32_t)pl[28+4*i] | ((uint32_t)pl[28+4*i+1]<<8) | ((uint32_t)pl[28+4*i+2]<<16) | ((uint32_t)pl[28+4*i+3]<<24);
+        cl[i] = ld32le(pl + 4 + 4 * i);
+        ul[i] = ld32le(pl + 28 + 4 * i);
+        if (ul[i] > tn * 4 + 64) return -1;
+        tot_u += (size_t)ul[i] + 32; /* 32-byte slack per sub-column for safe wildcopy */
     }
-    size_t off = REF2_HDR;
-    uint8_t *ub[REF2_NSUB] = {0};
+    uint8_t *scratch = malloc(tot_u ? tot_u : 1);
+    if (!scratch) return -2;
+    uint8_t *ub[REF2_NSUB];
+    size_t off = REF2_HDR, soff = 0;
     int rc = 0;
     for (int i = 0; i < REF2_NSUB; i++) {
         if (off + cl[i] > pln) { rc = -1; break; }
-        /* ul[] is an untrusted u32 and was used as an allocation size as-is:
-         * a header asking for 4 GiB is a memory-exhaustion request, not a
-         * stream.  No column can be larger than a few bytes per token. */
-        if (ul[i] > tn * 4 + 64) { rc = -1; break; }
-        ub[i] = malloc(ul[i] ? ul[i] : 1);
-        if (!ub[i]) { rc = -2; break; }
+        ub[i] = scratch + soff;
+        soff += (size_t)ul[i] + 32;
         size_t o = ul[i];
         if (cpenc_decompress(pl + off, cl[i], ub[i], &o) != 0 || o != ul[i]) { rc = -1; break; }
         off += cl[i];
     }
     if (rc == 0) {
-        uint8_t *ct = ub[0], *cln = ub[1], *cdl = ub[2], *cdh = ub[3], *ce = ub[4], *cx = ub[5];
-        size_t p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, p6 = 0, ti = 0;
-        /* Every index below comes out of an untrusted stream: the columns are
-         * decoded blocks whose contents a corrupted container controls, and
-         * nothing here was checked.  One flipped bit in a REF2 block walked
-         * p6 past the end of the literals column and the copy ran off the
-         * heap — fuzzing under guard pages caught it.  Each read is checked
-         * against its own column's length, each write against tn. */
-        while (p1 < ul[0]) {
-            if (ti >= tn) { rc = -1; goto out; }
-            uint8_t tag = ct[p1++]; tok[ti++] = tag;
-            uint32_t len = 0; int sh = 0;
-            for (;;) {
-                if (p2 >= ul[1] || ti >= tn || sh > 28) { rc = -1; goto out; }
-                uint8_t b = cln[p2++];
-                tok[ti++] = b;
-                len |= (uint32_t)(b & 0x7F) << sh;
-                if (!(b & 0x80)) break;
-                sh += 7;
-            }
-            if (tag == 0) {
-                if (p6 > ul[5] || (size_t)len > ul[5] - p6 ||
-                    (size_t)len > tn - ti) { rc = -1; goto out; }
-                memcpy(tok + ti, cx + p6, len); ti += len; p6 += len;
-            } else {
-                if (ul[2] < 2 || p3 > ul[2] - 2) { rc = -1; goto out; }
-                uint32_t dist = (uint32_t)cdl[p3] | ((uint32_t)cdl[p3+1] << 8); p3 += 2;
-                uint32_t dh = 0; sh = 0;
+        const uint8_t *ct = ub[0], *cln = ub[1], *cdl = ub[2], *cdh = ub[3], *ce = ub[4], *cx = ub[5];
+        const size_t ul0 = ul[0], ul1 = ul[1], ul2 = ul[2], ul3 = ul[3], ul4 = ul[4], ul5 = ul[5];
+        size_t p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, p6 = 0, o = 0;
+
+        /* Fast inner loop while comfortably away from stream & output tails */
+        while (p1 < ul0 && o + 32 <= outn) {
+            uint8_t tag = ct[p1++];
+            if (__builtin_expect(p2 >= ul1, 0)) { rc = -1; goto out2; }
+            uint32_t len = cln[p2++];
+            if (__builtin_expect(len & 0x80, 0)) {
+                len &= 0x7F; int sh = 7;
                 for (;;) {
-                    if (p4 >= ul[3] || sh > 28) { rc = -1; goto out; }
-                    uint8_t b = cdh[p4++];
-                    dh |= (uint32_t)(b & 0x7F) << sh;
+                    if (p2 >= ul1 || sh > 28) { rc = -1; goto out2; }
+                    uint8_t b = cln[p2++];
+                    len |= (uint32_t)(b & 0x7F) << sh;
                     if (!(b & 0x80)) break;
                     sh += 7;
                 }
-                dist |= dh << 16;
-                do {
-                    if (ti >= tn) { rc = -1; goto out; }
-                    uint8_t b = dist & 0x7F; dist >>= 7; if (dist) b |= 0x80; tok[ti++] = b;
-                } while (dist);
-                if (tag == 2) {
-                    uint32_t nex = 0; sh = 0;
+            }
+            if (tag == 0) {
+                if (__builtin_expect((size_t)len > ul5 - p6 || (size_t)len > outn - o, 0)) { rc = -1; goto out2; }
+                if (__builtin_expect(len <= 16, 1)) {
+                    memcpy(out + o, cx + p6, 16);
+                } else if (len <= 32) {
+                    memcpy(out + o, cx + p6, 16);
+                    memcpy(out + o + 16, cx + p6 + 16, 16);
+                } else {
+                    memcpy(out + o, cx + p6, len);
+                }
+                o += len; p6 += len;
+            } else if (__builtin_expect(tag == 1, 1)) {
+                if (__builtin_expect(p3 + 2 > ul2 || p4 >= ul3, 0)) { rc = -1; goto out2; }
+                uint16_t dlo; memcpy(&dlo, cdl + p3, 2); p3 += 2;
+                uint32_t dh = cdh[p4++];
+                if (__builtin_expect(dh & 0x80, 0)) {
+                    dh &= 0x7F; int sh = 7;
                     for (;;) {
-                        if (p5 >= ul[4] || ti >= tn || sh > 28) { rc = -1; goto out; }
+                        if (p4 >= ul3 || sh > 28) { rc = -1; goto out2; }
+                        uint8_t b = cdh[p4++];
+                        dh |= (uint32_t)(b & 0x7F) << sh;
+                        if (!(b & 0x80)) break;
+                        sh += 7;
+                    }
+                }
+                uint32_t dist = (uint32_t)dlo | (dh << 16);
+                if (__builtin_expect(!dist || dist > o || (size_t)len > outn - o, 0)) { rc = -1; goto out2; }
+                const uint8_t *srcm = out + o - dist;
+                uint8_t *dstm = out + o;
+                if (__builtin_expect(dist >= 16, 1)) {
+                    if (__builtin_expect(len <= 16, 1)) {
+                        memcpy(dstm, srcm, 16);
+                    } else if (len <= 32) {
+                        memcpy(dstm, srcm, 16);
+                        memcpy(dstm + 16, srcm + 16, 16);
+                    } else if (dist >= len) {
+                        memcpy(dstm, srcm, len);
+                    } else {
+                        uint32_t k = 0;
+                        for (; k + 16 <= len; k += 16) memcpy(dstm + k, srcm + k, 16);
+                        for (; k < len; k++) dstm[k] = srcm[k];
+                    }
+                } else if (dist >= 8) {
+                    uint32_t k = 0;
+                    for (; k + 8 <= len; k += 8) memcpy(dstm + k, srcm + k, 8);
+                    for (; k < len; k++) dstm[k] = srcm[k];
+                } else if (dist == 1) {
+                    memset(dstm, srcm[0], len);
+                } else {
+                    for (uint32_t k = 0; k < len; k++) dstm[k] = srcm[k];
+                }
+                o += len;
+            } else if (tag == 2) {
+                if (__builtin_expect(p3 + 2 > ul2 || p4 >= ul3, 0)) { rc = -1; goto out2; }
+                uint16_t dlo; memcpy(&dlo, cdl + p3, 2); p3 += 2;
+                uint32_t dh = cdh[p4++];
+                if (__builtin_expect(dh & 0x80, 0)) {
+                    dh &= 0x7F; int sh = 7;
+                    for (;;) {
+                        if (p4 >= ul3 || sh > 28) { rc = -1; goto out2; }
+                        uint8_t b = cdh[p4++];
+                        dh |= (uint32_t)(b & 0x7F) << sh;
+                        if (!(b & 0x80)) break;
+                        sh += 7;
+                    }
+                }
+                uint32_t dist = (uint32_t)dlo | (dh << 16);
+                if (__builtin_expect(!dist || dist > o || (size_t)len > outn - o, 0)) { rc = -1; goto out2; }
+                if (dist >= len) memcpy(out + o, out + o - dist, len);
+                else for (uint32_t k = 0; k < len; k++) out[o + k] = out[o + k - dist];
+                uint32_t nex = 0; int sh = 0;
+                for (;;) {
+                    if (p5 >= ul4 || sh > 28) { rc = -1; goto out2; }
+                    uint8_t b = ce[p5++];
+                    nex |= (uint32_t)(b & 0x7F) << sh;
+                    if (!(b & 0x80)) break;
+                    sh += 7;
+                }
+                uint32_t prev = 0;
+                for (uint32_t e = 0; e < nex; e++) {
+                    uint32_t gap = 0; sh = 0;
+                    for (;;) {
+                        if (p5 >= ul4 || sh > 28) { rc = -1; goto out2; }
                         uint8_t b = ce[p5++];
-                        tok[ti++] = b;
+                        gap |= (uint32_t)(b & 0x7F) << sh;
+                        if (!(b & 0x80)) break;
+                        sh += 7;
+                    }
+                    prev += gap;
+                    if (prev >= len || p5 >= ul4) { rc = -1; goto out2; }
+                    out[o + prev] = ce[p5++];
+                }
+                o += len;
+            } else { rc = -1; goto out2; }
+        }
+
+        /* Exact tail loop for last <32 output bytes */
+        while (p1 < ul0) {
+            uint8_t tag = ct[p1++];
+            if (p2 >= ul1) { rc = -1; goto out2; }
+            uint32_t len = cln[p2++];
+            if (len & 0x80) {
+                len &= 0x7F; int sh = 7;
+                for (;;) {
+                    if (p2 >= ul1 || sh > 28) { rc = -1; goto out2; }
+                    uint8_t b = cln[p2++];
+                    len |= (uint32_t)(b & 0x7F) << sh;
+                    if (!(b & 0x80)) break;
+                    sh += 7;
+                }
+            }
+            if (tag == 0) {
+                if (p6 > ul5 || (size_t)len > ul5 - p6 || (size_t)len > outn - o) { rc = -1; goto out2; }
+                memcpy(out + o, cx + p6, len);
+                o += len; p6 += len;
+            } else if (tag == 1 || tag == 2) {
+                if (ul2 < 2 || p3 > ul2 - 2 || p4 >= ul3) { rc = -1; goto out2; }
+                uint16_t dlo; memcpy(&dlo, cdl + p3, 2); p3 += 2;
+                uint32_t dh = cdh[p4++];
+                if (dh & 0x80) {
+                    dh &= 0x7F; int sh = 7;
+                    for (;;) {
+                        if (p4 >= ul3 || sh > 28) { rc = -1; goto out2; }
+                        uint8_t b = cdh[p4++];
+                        dh |= (uint32_t)(b & 0x7F) << sh;
+                        if (!(b & 0x80)) break;
+                        sh += 7;
+                    }
+                }
+                uint32_t dist = (uint32_t)dlo | (dh << 16);
+                if (!dist || dist > o || (size_t)len > outn - o) { rc = -1; goto out2; }
+                if (dist >= len) memcpy(out + o, out + o - dist, len);
+                else for (uint32_t k = 0; k < len; k++) out[o + k] = out[o + k - dist];
+                if (tag == 2) {
+                    uint32_t nex = 0; int sh = 0;
+                    for (;;) {
+                        if (p5 >= ul4 || sh > 28) { rc = -1; goto out2; }
+                        uint8_t b = ce[p5++];
                         nex |= (uint32_t)(b & 0x7F) << sh;
                         if (!(b & 0x80)) break;
                         sh += 7;
                     }
+                    uint32_t prev = 0;
                     for (uint32_t e = 0; e < nex; e++) {
+                        uint32_t gap = 0; sh = 0;
                         for (;;) {
-                            if (p5 >= ul[4] || ti >= tn) { rc = -1; goto out; }
-                            uint8_t b = ce[p5++]; tok[ti++] = b;
+                            if (p5 >= ul4 || sh > 28) { rc = -1; goto out2; }
+                            uint8_t b = ce[p5++];
+                            gap |= (uint32_t)(b & 0x7F) << sh;
                             if (!(b & 0x80)) break;
+                            sh += 7;
                         }
-                        if (p5 >= ul[4] || ti >= tn) { rc = -1; goto out; }
-                        tok[ti++] = ce[p5++];
+                        prev += gap;
+                        if (prev >= len || p5 >= ul4) { rc = -1; goto out2; }
+                        out[o + prev] = ce[p5++];
                     }
                 }
-            }
+                o += len;
+            } else { rc = -1; goto out2; }
         }
-        if (ti != tn) rc = -1;
+        if (o != outn) rc = -1;
     }
-out:
-    for (int i = 0; i < REF2_NSUB; i++) free(ub[i]);
+out2:
+    free(scratch);
     return rc;
 }
 
@@ -1673,8 +2354,8 @@ static int ref_profitable(const uint8_t *s, size_t sl, size_t base_len,
  * records that differ in a few scattered bytes look like noise to
  * delta/BWT and fall back to RAW — returning there meant the candidate
  * never ran and 1KB-record data stored at 1.00x instead of 57x. */
-static size_t ref_try(const uint8_t *s, size_t sl, uint8_t *d, size_t cap,
-                     size_t base_len, int mo) {
+static size_t ref_try_ex(const uint8_t *s, size_t sl, uint8_t *d, size_t cap,
+                        size_t base_len, int mo, int skip_dup16) {
     if (sl < 4096) return 0;
     /* No "main path is already good enough" shortcut here.  It cost a
      * periodic table 31x: the main path reached 95x and the reference
@@ -1682,34 +2363,28 @@ static size_t ref_try(const uint8_t *s, size_t sl, uint8_t *d, size_t cap,
      * it to 3013x.  The duplication sample below is the right gate —
      * it looks at the data, not at what the main path scored — and on
      * records, text and random data the outcome is unchanged. */
+    {
+        if (sl < 4096) return 0;
+        if (!skip_dup16) {
+            size_t bestpos = 0, bestlen = 0;
+            if (ref_dup_frac_best(s, sl, &bestpos, &bestlen) < REF_DUP_MIN) return 0;
+            if (base_len < sl && !ref_profitable(s, sl, base_len, mo, bestpos, bestlen)) return 0;
+        }
+    }
+    /* Fast single-pass direct-column REF2 for large blocks (>=64KB): skips
+     * tok allocation/serialization + double-pass ref_split2 + 2-way lazy probe.
+     * Falls back to ref_encode if tn < 16KB (where v1 0xFB can win). */
+    if (sl >= 65536) {
+        return ref_try_fast2(s, sl, d, cap, base_len);
+    }
     size_t tcap = sl + sl / 64 + 64;
     uint8_t *tok = malloc(tcap);
     if (!tok) return 0;
-    {
-        /* Two data-driven gates, both over the whole block.  The first is a
-         * spread duplication test (see ref_dup_frac_best); an earlier
-         * version also encoded the first 32KB here, but that sample cannot
-         * see repeats living further in — layer-0 KV is a per-token lookup
-         * table whose rows repeat 2.3x and whose first 85 rows are distinct
-         * — and it cost 16% of compression time on FP4 weights, where the
-         * spread test says no before a byte is matched.  Matches shorter
-         * than the 16-byte window are worth ~3 bytes each, so nothing of
-         * value is behind that gate.  The second predicts whether matching
-         * can beat the main path at all; it is the one that pays for
-         * itself on data where duplication exists but matching still
-         * loses. */
-        if (sl < 4096) { free(tok); return 0; }
-        size_t bestpos = 0, bestlen = 0;
-        if (ref_dup_frac_best(s, sl, &bestpos, &bestlen) < REF_DUP_MIN) { free(tok); return 0; }
-        /* Repeats exist, but can the matcher actually profit?  Predicting
-         * that is cheaper than finding out: the sample probe costs a
-         * fraction of a pass, and on the random-field log it saves the
-         * whole pass (13.4 vs 9.9 MB/s, identical output). */
-        if (!ref_profitable(s, sl, base_len, mo, bestpos, bestlen)) { free(tok); return 0; }
-    }
     size_t tn = ref_encode(s, sl, tok, tcap);
     size_t res = 0;
     if (tn && tn < sl) {
+        /* v1 only pays on small/sparse token streams where REF2_HDR overhead matters */
+        if (tn < 16384) {
         /* v1: the interleaved token stream as one block — wins on logs,
          * records and near-constant text, where matches are long and few
          * and the fixed columnar header dominates. */
@@ -1726,6 +2401,7 @@ static size_t ref_try(const uint8_t *s, size_t sl, uint8_t *d, size_t cap,
                 }
             }
             free(bb);
+        }
         }
         /* v2: columnar sub-streams — wins on source-like text, where the
          * token stream is dense short matches and each column gets its
@@ -1748,6 +2424,10 @@ static size_t ref_try(const uint8_t *s, size_t sl, uint8_t *d, size_t cap,
     }
     free(tok);
     return res;
+}
+static size_t ref_try(const uint8_t *s, size_t sl, uint8_t *d, size_t cap,
+                      size_t base_len, int mo) {
+    return ref_try_ex(s, sl, d, cap, base_len, mo, 0);
 }
 
 /* Segmented Huffman: split the symbol stream into SEGS independent
@@ -1829,7 +2509,7 @@ static size_t huff_size_exact(const uint8_t *p, size_t n, const uint32_t fq[256]
     uint8_t lens[256]; hlens(fq, lens);
     size_t hb = 0;
     for (int i = 0; i < 256; i++) if (fq[i]) hb += (size_t)fq[i] * lens[i];
-    return 264 + (hb + 7) / 8;
+    return 264 + (hb + 7) / 8 + (n >= HUFF4_MIN_N ? 15 : 0);
 }
 typedef struct {
     const uint8_t *data[2];  /* segment starts */
@@ -1904,132 +2584,206 @@ static int h_dec_seg(const uint8_t **sp, const uint8_t *end, uint8_t *dst, size_
 }
 
 static int h_dec(const uint8_t **sp,const uint8_t *end,uint8_t *dst,size_t n);
-static int h_dec_p(const uint8_t **sp,const uint8_t *end,uint8_t *dst,size_t n,int prefix){
-    const uint8_t *src=*sp;if(REMAIN(src,end)<264)return-1;
-    uint8_t lens[256];for(int i=0;i<256;i++)lens[i]=src[i];
-    uint32_t ul=(uint32_t)src[256]|((uint32_t)src[257]<<8)|((uint32_t)src[258]<<16)|((uint32_t)src[259]<<24);
-    uint32_t bsl=(uint32_t)src[260]|((uint32_t)src[261]<<8)|((uint32_t)src[262]<<16)|((uint32_t)src[263]<<24);
-    if(bsl > (uint32_t)(end-src)-264) return -1;
-    src+=264;const uint8_t *bse=src+bsl;
-    uint16_t code[256];uint8_t bits[256];hcodes(lens,code,bits);
-    uint16_t fast[HUFF_TABSZ];memset(fast,0,sizeof(fast));
-    for(int s=0;s<256;s++){if(lens[s]&&lens[s]<=HUFF_MAX){uint16_t c=code[s];int b=lens[s];
-        int xm=1<<(HUFF_MAX-b);
-        uint16_t v=(uint16_t)(((uint32_t)b<<8)|s);
-        for(int x=0;x<xm;x++){uint32_t fi=((uint32_t)c<<(HUFF_MAX-b))|(uint32_t)x;if(fi<HUFF_TABSZ)fast[fi]=v;}}}
-    size_t tgt=ul<n?ul:n;uint64_t buf=0;int cnt=0;
-    int norefill = getenv("CPENC_NOREFILL") ? 1 : 0;
-    for(size_t dc=0;dc<tgt;){
-        /* batch refill: one 4-byte load covers ~3-4 symbols instead of
-         * per-symbol byte reads.  The bitstream is MSB-first, so each
-         * loaded byte must be bit-reversed before shifting into the
-         * window (a plain LE load would feed LSB-first bits to the
-         * consumer).  cnt stays <= 64 (refill gated at 32). */
-        if(!norefill&&cnt<=32&&src+4<=bse){
-            uint32_t w;memcpy(&w,src,4);src+=4;
-            /* old bits move up (like the per-byte buf<<8), new bytes land
-             * in the low end — MSB-first consumer reads the old bits first */
-            buf=(buf<<32)|(uint64_t)__builtin_bswap32(w);
-            cnt+=32;
-        }
-        while(cnt<HUFF_MAX&&src<bse){buf=(buf<<8)|(*src++);cnt+=8;}
-        if(cnt<HUFF_MAX){buf<<=(HUFF_MAX-cnt);cnt=HUFF_MAX;}
-        uint16_t v=fast[(buf>>(cnt-HUFF_MAX))&(HUFF_WSZ-1)];
-        if(!(v>>8)) return -1;
-        if((v>>8)==1){
-            uint8_t s1=(uint8_t)fast[0];  /* code=0 1-bit symbol (not v: v may be the code=1 one) */
-            uint16_t v2=fast[HUFF_WSZ/2];
-            uint8_t s2=(uint8_t)v2;
-            int s2len=v2>>8;
-            for(;;){
-                if(cnt<=1){
-                    if(src<bse){buf=(buf<<8)|(*src++);cnt+=8;}
-                    else{buf<<=(HUFF_MAX-cnt);cnt=HUFF_MAX;break;}
-                }
-                if((buf>>(cnt-1))&1){
-                    if(s2len!=1) break;
-                    dst[dc]=(uint8_t)((uint16_t)s2+(dc?(uint16_t)dst[dc-1]:0));
-                    dc++;cnt-=1;
-                    if(dc>=tgt)break;
-                    continue;
-                }
-                dst[dc]=(uint8_t)((uint16_t)s1+(dc?(uint16_t)dst[dc-1]:0));
-                dc++;cnt-=1;
-                if(dc>=tgt)break;
+static int h_dec_1stream(const uint16_t fast[HUFF_WSZ], int complete,
+                         const uint8_t *src, const uint8_t *bse, int bit_off,
+                         uint8_t *dst, size_t tgt) {
+    size_t dc = 0;
+    if (complete) {
+        int has_z1 = ((fast[0] >> 8) == 1);
+        uint8_t zsym = (uint8_t)fast[0];
+        while (dc + 4 <= tgt && src + 8 <= bse) {
+            uint64_t w; memcpy(&w, src, 8);
+            uint64_t bb = __builtin_bswap64(w) << bit_off;
+            if (has_z1 && !(bb >> (64 - 4))) {
+                int avail = 64 - bit_off;
+                int z = bb ? __builtin_clzll(bb) : avail;
+                if (z > avail) z = avail;
+                size_t rem = tgt - dc;
+                if ((size_t)z > rem) z = (int)rem;
+                memset(dst + dc, zsym, (size_t)z);
+                dc += (size_t)z;
+                bit_off += z;
+                src += bit_off >> 3;
+                bit_off &= 7;
+                continue;
             }
-            continue;
+            uint16_t v0 = fast[bb >> (64 - HUFF_MAX)]; int l0 = v0 >> 8; bb <<= l0;
+            uint16_t v1 = fast[bb >> (64 - HUFF_MAX)]; int l1 = v1 >> 8; bb <<= l1;
+            uint16_t v2 = fast[bb >> (64 - HUFF_MAX)]; int l2 = v2 >> 8; bb <<= l2;
+            uint16_t v3 = fast[bb >> (64 - HUFF_MAX)]; int l3 = v3 >> 8;
+            dst[dc]     = (uint8_t)v0;
+            dst[dc + 1] = (uint8_t)v1;
+            dst[dc + 2] = (uint8_t)v2;
+            dst[dc + 3] = (uint8_t)v3;
+            dc += 4;
+            bit_off += l0 + l1 + l2 + l3;
+            src += bit_off >> 3;
+            bit_off &= 7;
         }
-        dst[dc]=(uint8_t)((uint16_t)v+(dc?(uint16_t)dst[dc-1]:0));
-        cnt-=(v>>8);dc++;
     }
-    *sp=bse;return 0;
+    uint64_t buf = 0; int cnt = 0;
+    if (bit_off) {
+        if (src >= bse) return -1;
+        buf = (uint64_t)((*src++) & ((1u << (8 - bit_off)) - 1));
+        cnt = 8 - bit_off;
+    }
+    for (; dc < tgt;) {
+        while (cnt < HUFF_MAX && src < bse) { buf = (buf << 8) | (*src++); cnt += 8; }
+        if (cnt < HUFF_MAX) { buf <<= (HUFF_MAX - cnt); cnt = HUFF_MAX; }
+        uint16_t v = fast[(buf >> (cnt - HUFF_MAX)) & (HUFF_WSZ - 1)];
+        if (!(v >> 8)) return -1;
+        dst[dc++] = (uint8_t)v;
+        cnt -= (v >> 8);
+    }
+    return 0;
+}
+
+static int h_dec_4stream(const uint16_t fast[HUFF_WSZ], int complete,
+                         const uint8_t *src, uint32_t bsl,
+                         uint8_t *dst, size_t tgt) {
+    if (bsl < 12) return -1;
+    uint32_t l0 = (uint32_t)src[0] | ((uint32_t)src[1]<<8) | ((uint32_t)src[2]<<16) | ((uint32_t)src[3]<<24);
+    uint32_t l1 = (uint32_t)src[4] | ((uint32_t)src[5]<<8) | ((uint32_t)src[6]<<16) | ((uint32_t)src[7]<<24);
+    uint32_t l2 = (uint32_t)src[8] | ((uint32_t)src[9]<<8) | ((uint32_t)src[10]<<16) | ((uint32_t)src[11]<<24);
+    if ((uint64_t)12 + l0 + l1 + l2 > bsl) return -1;
+    uint32_t l3 = bsl - 12 - l0 - l1 - l2;
+    const uint8_t *s0 = src + 12, *e0 = s0 + l0;
+    const uint8_t *s1 = e0,       *e1 = s1 + l1;
+    const uint8_t *s2 = e1,       *e2 = s2 + l2;
+    const uint8_t *s3 = e2,       *e3 = s3 + l3;
+
+    size_t q = tgt >> 2;
+    uint8_t *o0 = dst, *o1 = dst + q, *o2 = dst + 2 * q, *o3 = dst + 3 * q;
+    size_t c = 0;
+    int bo0 = 0, bo1 = 0, bo2 = 0, bo3 = 0;
+
+    if (complete) {
+        int has_z1 = ((fast[0] >> 8) == 1);
+        uint8_t zsym = (uint8_t)fast[0];
+        while (c + 4 <= q && s0 + 8 <= e0 && s1 + 8 <= e1 && s2 + 8 <= e2 && s3 + 8 <= e3) {
+            uint64_t w0, w1, w2, w3;
+            memcpy(&w0, s0, 8); memcpy(&w1, s1, 8); memcpy(&w2, s2, 8); memcpy(&w3, s3, 8);
+            uint64_t b0 = __builtin_bswap64(w0) << bo0;
+            uint64_t b1 = __builtin_bswap64(w1) << bo1;
+            uint64_t b2 = __builtin_bswap64(w2) << bo2;
+            uint64_t b3 = __builtin_bswap64(w3) << bo3;
+
+            /* Super-fast all-zero-run skip when all 4 streams are in a 1-bit run */
+            if (has_z1 && !((b0 | b1 | b2 | b3) >> (64 - 8))) {
+                uint64_t comb = b0 | b1 | b2 | b3;
+                int avail = 64 - bo0;
+                if (64 - bo1 < avail) avail = 64 - bo1;
+                if (64 - bo2 < avail) avail = 64 - bo2;
+                if (64 - bo3 < avail) avail = 64 - bo3;
+                int z = comb ? __builtin_clzll(comb) : avail;
+                if (z > avail) z = avail;
+                size_t rem = q - c;
+                if ((size_t)z > rem) z = (int)rem;
+                memset(o0 + c, zsym, (size_t)z);
+                memset(o1 + c, zsym, (size_t)z);
+                memset(o2 + c, zsym, (size_t)z);
+                memset(o3 + c, zsym, (size_t)z);
+                c += (size_t)z;
+                bo0 += z; s0 += bo0 >> 3; bo0 &= 7;
+                bo1 += z; s1 += bo1 >> 3; bo1 &= 7;
+                bo2 += z; s2 += bo2 >> 3; bo2 &= 7;
+                bo3 += z; s3 += bo3 >> 3; bo3 &= 7;
+                continue;
+            }
+
+            /* 4 independent streams x 4 symbols = 16 symbols/iter (4x ILP + 32-bit stores) */
+            uint16_t v0 = fast[b0 >> (64 - HUFF_MAX)]; int k0 = v0 >> 8; b0 <<= k0; uint32_t p0 = (uint8_t)v0; int t0 = k0;
+            uint16_t v1 = fast[b1 >> (64 - HUFF_MAX)]; int k1 = v1 >> 8; b1 <<= k1; uint32_t p1 = (uint8_t)v1; int t1 = k1;
+            uint16_t v2 = fast[b2 >> (64 - HUFF_MAX)]; int k2 = v2 >> 8; b2 <<= k2; uint32_t p2 = (uint8_t)v2; int t2 = k2;
+            uint16_t v3 = fast[b3 >> (64 - HUFF_MAX)]; int k3 = v3 >> 8; b3 <<= k3; uint32_t p3 = (uint8_t)v3; int t3 = k3;
+
+            v0 = fast[b0 >> (64 - HUFF_MAX)]; k0 = v0 >> 8; b0 <<= k0; p0 |= (uint32_t)(uint8_t)v0 << 8; t0 += k0;
+            v1 = fast[b1 >> (64 - HUFF_MAX)]; k1 = v1 >> 8; b1 <<= k1; p1 |= (uint32_t)(uint8_t)v1 << 8; t1 += k1;
+            v2 = fast[b2 >> (64 - HUFF_MAX)]; k2 = v2 >> 8; b2 <<= k2; p2 |= (uint32_t)(uint8_t)v2 << 8; t2 += k2;
+            v3 = fast[b3 >> (64 - HUFF_MAX)]; k3 = v3 >> 8; b3 <<= k3; p3 |= (uint32_t)(uint8_t)v3 << 8; t3 += k3;
+
+            v0 = fast[b0 >> (64 - HUFF_MAX)]; k0 = v0 >> 8; b0 <<= k0; p0 |= (uint32_t)(uint8_t)v0 << 16; t0 += k0;
+            v1 = fast[b1 >> (64 - HUFF_MAX)]; k1 = v1 >> 8; b1 <<= k1; p1 |= (uint32_t)(uint8_t)v1 << 16; t1 += k1;
+            v2 = fast[b2 >> (64 - HUFF_MAX)]; k2 = v2 >> 8; b2 <<= k2; p2 |= (uint32_t)(uint8_t)v2 << 16; t2 += k2;
+            v3 = fast[b3 >> (64 - HUFF_MAX)]; k3 = v3 >> 8; b3 <<= k3; p3 |= (uint32_t)(uint8_t)v3 << 16; t3 += k3;
+
+            v0 = fast[b0 >> (64 - HUFF_MAX)]; k0 = v0 >> 8; p0 |= (uint32_t)(uint8_t)v0 << 24; t0 += k0;
+            v1 = fast[b1 >> (64 - HUFF_MAX)]; k1 = v1 >> 8; p1 |= (uint32_t)(uint8_t)v1 << 24; t1 += k1;
+            v2 = fast[b2 >> (64 - HUFF_MAX)]; k2 = v2 >> 8; p2 |= (uint32_t)(uint8_t)v2 << 24; t2 += k2;
+            v3 = fast[b3 >> (64 - HUFF_MAX)]; k3 = v3 >> 8; p3 |= (uint32_t)(uint8_t)v3 << 24; t3 += k3;
+
+            memcpy(o0 + c, &p0, 4); memcpy(o1 + c, &p1, 4);
+            memcpy(o2 + c, &p2, 4); memcpy(o3 + c, &p3, 4);
+
+            c += 4;
+            bo0 += t0; s0 += bo0 >> 3; bo0 &= 7;
+            bo1 += t1; s1 += bo1 >> 3; bo1 &= 7;
+            bo2 += t2; s2 += bo2 >> 3; bo2 &= 7;
+            bo3 += t3; s3 += bo3 >> 3; bo3 &= 7;
+        }
+    }
+    if (c < q && h_dec_1stream(fast, complete, s0, e0, bo0, o0 + c, q - c)) return -1;
+    if (c < q && h_dec_1stream(fast, complete, s1, e1, bo1, o1 + c, q - c)) return -1;
+    if (c < q && h_dec_1stream(fast, complete, s2, e2, bo2, o2 + c, q - c)) return -1;
+    if (c < tgt - 3 * q && h_dec_1stream(fast, complete, s3, e3, bo3, o3 + c, (tgt - 3 * q) - c)) return -1;
+    return 0;
+}
+
+static int h_dec_core(const uint8_t **sp, const uint8_t *end, uint8_t *dst, size_t n, int do_prefix) {
+    const uint8_t *src = *sp;
+    if (REMAIN(src, end) < 264) return -1;
+    uint8_t lens[256]; memcpy(lens, src, 256);
+    uint32_t ul = (uint32_t)src[256] | ((uint32_t)src[257]<<8) | ((uint32_t)src[258]<<16) | ((uint32_t)src[259]<<24);
+    uint32_t raw_bsl = (uint32_t)src[260] | ((uint32_t)src[261]<<8) | ((uint32_t)src[262]<<16) | ((uint32_t)src[263]<<24);
+    int is4 = (int)(raw_bsl >> 31);
+    uint32_t bsl = raw_bsl & 0x7FFFFFFFu;
+    if (bsl > (uint32_t)(end - src) - 264) return -1;
+    src += 264;
+    const uint8_t *bse = src + bsl;
+    uint16_t code[256]; uint8_t bits[256]; hcodes(lens, code, bits);
+    uint16_t fast[HUFF_WSZ]; memset(fast, 0, sizeof(fast));
+    size_t filled = 0;
+    for (int s = 0; s < 256; s++) {
+        if (lens[s] && lens[s] <= HUFF_MAX) {
+            uint16_t c = code[s]; int b = lens[s];
+            int xm = 1 << (HUFF_MAX - b);
+            uint16_t v = (uint16_t)(((uint32_t)b << 8) | s);
+            uint32_t base = (uint32_t)c << (HUFF_MAX - b);
+            if (base + (uint32_t)xm <= HUFF_WSZ) {
+                for (int x = 0; x < xm; x++) fast[base + (uint32_t)x] = v;
+                filled += (size_t)xm;
+            }
+        }
+    }
+    size_t tgt = ul < n ? ul : n;
+    int complete = (filled == HUFF_WSZ);
+    int rc;
+    if (is4) {
+        rc = h_dec_4stream(fast, complete, src, bsl, dst, tgt);
+    } else {
+        rc = h_dec_1stream(fast, complete, src, bse, 0, dst, tgt);
+    }
+    if (rc) return -1;
+    if (do_prefix && tgt > 0) {
+        uint8_t prev = dst[0];
+        size_t i = 1;
+        for (; i + 4 <= tgt; i += 4) {
+            prev = (uint8_t)(prev + dst[i]);     dst[i]     = prev;
+            prev = (uint8_t)(prev + dst[i + 1]); dst[i + 1] = prev;
+            prev = (uint8_t)(prev + dst[i + 2]); dst[i + 2] = prev;
+            prev = (uint8_t)(prev + dst[i + 3]); dst[i + 3] = prev;
+        }
+        for (; i < tgt; i++) { prev = (uint8_t)(prev + dst[i]); dst[i] = prev; }
+    }
+    *sp = bse;
+    return 0;
+}
+static int h_dec_p(const uint8_t **sp,const uint8_t *end,uint8_t *dst,size_t n,int prefix){
+    (void)prefix;
+    return h_dec_core(sp, end, dst, n, 1);
 }
 static int h_dec(const uint8_t **sp,const uint8_t *end,uint8_t *dst,size_t n){
-    const uint8_t *src=*sp;if(REMAIN(src,end)<264)return-1;
-    uint8_t lens[256];for(int i=0;i<256;i++)lens[i]=src[i];
-    uint32_t ul=(uint32_t)src[256]|((uint32_t)src[257]<<8)|((uint32_t)src[258]<<16)|((uint32_t)src[259]<<24);
-    uint32_t bsl=(uint32_t)src[260]|((uint32_t)src[261]<<8)|((uint32_t)src[262]<<16)|((uint32_t)src[263]<<24);
-    /* bsl comes from the stream: reject out-of-range before any pointer
-     * arithmetic, or a corrupted block reads past the input buffer */
-    if(bsl > (uint32_t)(end-src)-264) return -1;
-    src+=264;const uint8_t *bse=src+bsl;
-    uint16_t code[256];uint8_t bits[256];hcodes(lens,code,bits);
-    /* fast table: high byte = code length, low byte = symbol — one lookup
-     * yields both, avoiding the second lens[] access per symbol */
-    uint16_t fast[HUFF_TABSZ];memset(fast,0,sizeof(fast));
-    for(int s=0;s<256;s++){if(lens[s]&&lens[s]<=HUFF_MAX){uint16_t c=code[s];int b=lens[s];
-        int xm=1<<(HUFF_MAX-b);
-        uint16_t v=(uint16_t)(((uint32_t)b<<8)|s);
-        for(int x=0;x<xm;x++){uint32_t fi=((uint32_t)c<<(HUFF_MAX-b))|(uint32_t)x;if(fi<HUFF_TABSZ)fast[fi]=v;}}}
-    size_t tgt=ul<n?ul:n;uint64_t buf=0;int cnt=0;
-    int norefill = getenv("CPENC_NOREFILL") ? 1 : 0;
-    for(size_t dc=0;dc<tgt;){
-        /* batch refill: one 4-byte load covers ~3-4 symbols instead of
-         * per-symbol byte reads.  The bitstream is MSB-first, so each
-         * loaded byte must be bit-reversed before shifting into the
-         * window (a plain LE load would feed LSB-first bits to the
-         * consumer).  cnt stays <= 64 (refill gated at 32). */
-        if(!norefill&&cnt<=32&&src+4<=bse){
-            uint32_t w;memcpy(&w,src,4);src+=4;
-            /* old bits move up (like the per-byte buf<<8), new bytes land
-             * in the low end — MSB-first consumer reads the old bits first */
-            buf=(buf<<32)|(uint64_t)__builtin_bswap32(w);
-            cnt+=32;
-        }
-        while(cnt<HUFF_MAX&&src<bse){buf=(buf<<8)|(*src++);cnt+=8;}
-        if(cnt<HUFF_MAX){buf<<=(HUFF_MAX-cnt);cnt=HUFF_MAX;}
-        uint16_t v=fast[(buf>>(cnt-HUFF_MAX))&(HUFF_WSZ-1)];
-        if(!(v>>8)) return -1;
-        /* fast path: canonical 1-bit codes (top bit 0) — skewed streams
-         * like FP4 deltas are dominated by one symbol; consume runs of it
-         * at ~2 ops/symbol instead of the full table lookup */
-        if((v>>8)==1){
-            uint8_t s1=(uint8_t)fast[0];  /* code=0 1-bit symbol (not v: v may be the code=1 one) */
-            uint16_t v2=fast[HUFF_WSZ/2];
-            uint8_t s2=(uint8_t)v2;
-            int s2len=v2>>8;
-            for(;;){
-                if(cnt<=1){
-                    if(src<bse){buf=(buf<<8)|(*src++);cnt+=8;}
-                    else{buf<<=(HUFF_MAX-cnt);cnt=HUFF_MAX;break;}
-                }
-                if((buf>>(cnt-1))&1){
-                    /* other symbol: 1-bit only if it really is; longer
-                     * codes go to the slow path (which won't bounce back) */
-                    if(s2len!=1) break;
-                    dst[dc++]=s2;cnt-=1;
-                    if(dc>=tgt)break;
-                    continue;
-                }
-                dst[dc++]=s1;cnt-=1;
-                if(dc>=tgt)break;
-            }
-            continue;
-        }
-        dst[dc]=(uint8_t)v;cnt-=(v>>8);
-        dc++;
-    }
-    *sp=bse;return 0;
+    return h_dec_core(sp, end, dst, n, 0);
 }
 
 /* ── RLE2: bzip2-style zero-run coding on the MTF stream (v7) ─────
@@ -2208,7 +2962,35 @@ static int cpenc_compress_core(const void *sv, size_t sl, void *dv, size_t *dl,
     }
     d[2] = CPENC_VERSION;
     hdr_comp(d, (uint32_t)(bl - CPENC_HEADER_SIZE + 4));
-    st32le(d + bl, cpenc_crc32(sv, sl));
+    {
+        /* If SEG block where all sub-blocks are v8+ non-HEX, combine their
+         * already-computed CRCs in O(n_seg) with zero second scan of sv. */
+        int combined = 0;
+        uint32_t acc = 0;
+        if (d[3] == CPENC_STRIDE_SEG && bl >= CPENC_HEADER_SIZE + 4) {
+            uint32_t n_seg = ld32le(d + CPENC_HEADER_SIZE);
+            if (n_seg >= 1 && bl >= CPENC_HEADER_SIZE + 4 + (size_t)n_seg * 4) {
+                const uint8_t *lp = d + CPENC_HEADER_SIZE + 4;
+                const uint8_t *sp = lp + (size_t)n_seg * 4;
+                size_t uacc = 0;
+                int ok = 1;
+                for (uint32_t k = 0; k < n_seg; k++) {
+                    uint32_t clen = ld32le(lp + (size_t)k * 4);
+                    if (clen < CPENC_HEADER_SIZE + 4 || (size_t)(sp - d) + clen > bl) { ok = 0; break; }
+                    if (sp[2] < 8 || sp[3] == CPENC_STRIDE_HEX) { ok = 0; break; }
+                    uint32_t sc = ld32le(sp + 8);
+                    if (sc < 4 || CPENC_HEADER_SIZE + (size_t)sc > clen) { ok = 0; break; }
+                    uint32_t ulen = ld32le(sp + 4);
+                    uint32_t scrc = ld32le(sp + CPENC_HEADER_SIZE + sc - 4);
+                    acc = (k == 0) ? scrc : cpenc_crc32_combine(acc, scrc, ulen);
+                    uacc += ulen;
+                    sp += clen;
+                }
+                if (ok && uacc == sl) combined = 1;
+            }
+        }
+        st32le(d + bl, combined ? acc : cpenc_crc32(sv, sl));
+    }
     *dl = bl + 4;
     return 0;
 }
@@ -2233,6 +3015,74 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
         memcpy(d+CPENC_HEADER_SIZE+1,s,sl);*dl=CPENC_HEADER_SIZE+1+sl;return 0;
     }
 
+    /* Small-page random-access fast path (<=16 KiB, e.g. 4K/16K zswap/swap):
+     * skips vfeat/hex/BWT/multi-stride/512KB-hash-clear and runs an L1-cached
+     * 8 KB LZ + single-pass Huffman (or RAW), 100% standard wire format. */
+    if (ra && sl <= 16384 && !(no_bwt && no_lz)) {
+        uint8_t tok[17408];
+        size_t tn = ref_encode_small(s, sl, tok, sizeof(tok));
+        size_t raw_tot = CPENC_HEADER_SIZE + 1 + sl;
+        if (tn > 0 && tn + CPENC_HEADER_SIZE + 1 + 4 < sl) {
+            /* Emit CPENC_STRIDE_REF wrapping inner CPENC_STRIDE_1 (Huffman) or RAW */
+            uint8_t *inner = d + CPENC_HEADER_SIZE;
+            size_t icap = (*dl > CPENC_HEADER_SIZE + 4) ? (*dl - CPENC_HEADER_SIZE - 4) : 0;
+            size_t ilen = 0;
+            /* Try 1-pass Huffman on token stream if >= 512 bytes */
+            if (tn >= 256 && icap >= CPENC_HEADER_SIZE + 3 + tn + 4) {
+                uint32_t fq[256]; freq256(tok, tn, fq);
+                uint8_t lens[256]; uint16_t code[256]; uint8_t bits[256];
+                hlens(fq, lens); hcodes(lens, code, bits);
+                uint8_t *ho = inner + CPENC_HEADER_SIZE;
+                ho[0] = CPENC_LAG_NONE;
+                ho[1] = 0; /* order = 0 */
+                ho[2] = 2; /* tag = 2 (Huffman) */
+                uint32_t used = h_enc(tok, tn, lens, code, bits, ho + 3, icap - CPENC_HEADER_SIZE - 3 - 4);
+                if (used > 0 && (size_t)used + 3 < 1 + tn) {
+                    size_t body = 3 + (size_t)used;
+                    hdr_put(inner, 1, (uint32_t)tn, (uint32_t)(body + 4));
+                    st32le(inner + CPENC_HEADER_SIZE + body, cpenc_crc32(tok, tn));
+                    ilen = CPENC_HEADER_SIZE + body + 4;
+                }
+            }
+            if (ilen == 0 && icap >= CPENC_HEADER_SIZE + 1 + tn + 4) {
+                hdr_put(inner, CPENC_STRIDE_RAW, (uint32_t)tn, (uint32_t)(1 + tn + 4));
+                inner[CPENC_HEADER_SIZE] = CPENC_LAG_NONE;
+                memcpy(inner + CPENC_HEADER_SIZE + 1, tok, tn);
+                st32le(inner + CPENC_HEADER_SIZE + 1 + tn, cpenc_crc32(tok, tn));
+                ilen = CPENC_HEADER_SIZE + 1 + tn + 4;
+            }
+            if (ilen > 0 && CPENC_HEADER_SIZE + ilen < raw_tot) {
+                hdr_put(d, CPENC_STRIDE_REF, (uint32_t)sl, (uint32_t)ilen);
+                *dl = CPENC_HEADER_SIZE + ilen;
+                return 0;
+            }
+        }
+        /* Fallback: single-pass Huffman directly on raw page, else RAW */
+        if (*dl >= CPENC_HEADER_SIZE + 3 + sl) {
+            {
+            uint32_t fq[256]; freq256(s, sl, fq);
+            uint8_t lens[256]; uint16_t code[256]; uint8_t bits[256];
+            hlens(fq, lens); hcodes(lens, code, bits);
+            uint8_t *ho = d + CPENC_HEADER_SIZE;
+            ho[0] = CPENC_LAG_NONE;
+            ho[1] = 0;
+            ho[2] = 2;
+            uint32_t used = h_enc(s, sl, lens, code, bits, ho + 3, *dl - CPENC_HEADER_SIZE - 3);
+            if (used > 0 && (size_t)used + 3 < 1 + sl) {
+                hdr_put(d, 1, (uint32_t)sl, (uint32_t)(3 + used));
+                *dl = CPENC_HEADER_SIZE + 3 + (size_t)used;
+                return 0;
+            }
+        }
+        }
+        if (*dl < raw_tot) return -1;
+        hdr_put(d, CPENC_STRIDE_RAW, (uint32_t)sl, (uint32_t)(1 + sl));
+        d[CPENC_HEADER_SIZE] = CPENC_LAG_NONE;
+        memcpy(d + CPENC_HEADER_SIZE + 1, s, sl);
+        *dl = raw_tot;
+        return 0;
+    }
+
     /* Algebraic gate: w is the f(x1)=f(x2) statistic over the window
      * vector.  A block with almost no repeated 4-byte windows cannot win
      * with a match layer, so REF/BWT are skipped instead of trial-
@@ -2241,8 +3091,11 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
      * both candidates unchanged.  Inner recursions (no_bwt && no_lz) skip
      * the measurement; CPENC_NO_GATE disables the gate for A/B tests. */
     int allow_ref = 1, allow_bwt = 1;
+    VFeat vf; memset(&vf, 0, sizeof(vf));
+    int vf_valid = 0;
     if (!(no_bwt && no_lz) && (!getenv("CPENC_NO_GATE") || getenv("CPENC_VFEAT"))) {
-        VFeat vf; vfeat(s, sl, &vf, getenv("CPENC_VFEAT") || getenv("CPENC_CHOOSE"));
+        vfeat(s, sl, &vf, getenv("CPENC_VFEAT") || getenv("CPENC_CHOOSE"));
+        vf_valid = 1;
         if (getenv("CPENC_VFEAT"))
             fprintf(stderr, "VFEAT n=%zu z=%.3f a2=%.3f a4=%.3f a8=%.3f w=%.4f "
                     "r1=%.3f r2=%.3f r4=%.3f r8=%.3f r16=%.3f kbest=%d drho=%.3f lr=%.4f lr16=%.4f lr32=%.4f cover=%.3f ap1=%.3f ap2=%.3f rsim=%.3f rdup=%.3f dapprox=%.3f dshape=%.3f ms=%.3f ml=%.3f\n",
@@ -2251,6 +3104,15 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
                     vf.kbest, vf.drho, vf.lr, vf.lr16, vf.lr32, vf.cover, vf.ap1, vf.ap2, vf.rsim, vf.rdup, vf.dapprox, vf.dshape, vf.ml_short, vf.ml_long);
         allow_ref = vf.w >= 0.005;
         allow_bwt = vf.w >= 0.10;
+        if (!allow_ref && !allow_bwt && vf.z < 0.02 && vf.a2 < 0.02 && vf.a4 < 0.02 && vf.a8 < 0.02 &&
+            sl >= 4096 && sl < CPENC_SEG_MIN && ent(s, 4096) > 7.85 && ent(s + sl / 2, 2048) > 7.85) {
+            if (*dl < CPENC_HEADER_SIZE + 1 + sl) return -1;
+            hdr_put((uint8_t*)d, CPENC_STRIDE_RAW, (uint32_t)sl, (uint32_t)(1 + sl));
+            d[CPENC_HEADER_SIZE] = CPENC_LAG_NONE;
+            memcpy(d + CPENC_HEADER_SIZE + 1, s, sl);
+            *dl = CPENC_HEADER_SIZE + 1 + sl;
+            return 0;
+        }
         /* Threshold rule (fitted on 32 text blocks, 30/32): when both
          * approximation rates are high the block is REF territory, else
          * BWT.  Exclusive choice = one match layer instead of two. */
@@ -2282,7 +3144,7 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
      * windows separate them; anything in between still gets the exact
      * scan, so the only risk is a hex file whose every sampled window
      * looks binary. */
-    int hex_scan = (sl < 256) ? 0 : 1;
+    int hex_scan = (sl < 256 || (no_bwt && no_lz)) ? 0 : 1;
     if (hex_scan && sl >= 8192) {
         hex_scan = 0;
         for (int k = 0; k < 4 && !hex_scan; k++) {
@@ -2462,9 +3324,47 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
     if (want_seg && (n_seg < 2 || ent(s, 2048) < 1.0)) want_seg = 0;
     if (want_seg && (size_t)nthr > n_seg) nthr = (int)n_seg;
     if (want_seg) {
+        /* Multi-point distribution probe: detect heterogeneous (mixed) blocks
+         * across 16 spread 2KB windows (<30us).  Mixed blocks skip monolithic
+         * pre_ref and route each segment independently via its own vfeat(). */
+        int block_mixed = 0;
+        if (!no_lz && !hex_mode && !ra && allow_ref && sl >= (256u << 10)) {
+            const size_t KW = 16, W = 2048;
+            size_t n_rand = 0, n_stride = 0;
+            for (size_t wi = 0; wi < KW; wi++) {
+                size_t off = (sl - W) * wi / (KW - 1);
+                const uint8_t *wp = s + off;
+                double ew = ent(wp, W);
+                size_t zw = 0, a4w = 0;
+                for (size_t j = 1; j < W; j++) if (wp[j] == wp[j - 1]) zw++;
+                for (size_t j = 4; j < W; j++) if (wp[j] == wp[j - 4]) a4w++;
+                double fz = (double)zw / (double)(W - 1);
+                double fa4 = (double)a4w / (double)(W - 4);
+                if (ew > 7.85 && fz < 0.02 && fa4 < 0.02) n_rand++;
+                else if (fa4 > 0.40 && fz < 0.15) n_stride++;
+            }
+            if ((n_rand > 0 && n_rand < KW) || (n_stride > 0 && n_stride < KW))
+                block_mixed = 1;
+        }
+        uint8_t *pre_ref = NULL;
+        size_t pre_ref_len = 0;
+        int pre_ref_ran = 0;
+        if (!no_lz && !hex_mode && !ra && allow_ref && !block_mixed) {
+            pre_ref_ran = 1;
+            size_t r = ref_try(s, sl, d, *dl, sl, mo);
+            if (r && r * 10 <= sl * 9) {
+                *dl = r;
+                free(hexbuf);
+                return 0;
+            }
+            if (r) {
+                pre_ref = malloc(r);
+                if (pre_ref) { memcpy(pre_ref, d, r); pre_ref_len = r; }
+            }
+        }
         size_t ext = hex_mode ? 1 : 0;      /* real-stride byte for hex wrapper */
         size_t need = CPENC_HEADER_SIZE + ext + 4 + n_seg * 4;
-        if (*dl < need) { free(hexbuf); return -1; }
+        if (*dl < need) { free(pre_ref); free(hexbuf); return -1; }
         hdr_head((uint8_t*)d, hex_mode ? CPENC_STRIDE_HEX : CPENC_STRIDE_SEG, (uint32_t)sl);
         uint8_t *op = d + CPENC_HEADER_SIZE;
         if (hex_mode) *op++ = CPENC_STRIDE_SEG;
@@ -2477,10 +3377,10 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
              * then a sequential pass assembles the stream */
             uint8_t **bufs = malloc(n_seg * sizeof(uint8_t*));
             SegEncJob *jobs = calloc(n_seg, sizeof(SegEncJob));
-            if (!bufs || !jobs) { free(bufs); free(jobs); free(hexbuf); return -1; }
+            if (!bufs || !jobs) { free(bufs); free(jobs); free(pre_ref); free(hexbuf); return -1; }
             for (size_t k = 0; k < n_seg; k++) {
                 bufs[k] = malloc(cpenc_max_compressed_size(seg_sz) + 64);
-                if (!bufs[k]) { for (size_t j = 0; j < k; j++) free(bufs[j]); free(bufs); free(jobs); free(hexbuf); return -1; }
+                if (!bufs[k]) { for (size_t j = 0; j < k; j++) free(bufs[j]); free(bufs); free(jobs); free(pre_ref); free(hexbuf); return -1; }
                 jobs[k].src = s + k * seg_sz;
                 jobs[k].len = sl - k * seg_sz;
                 if (jobs[k].len > seg_sz) jobs[k].len = seg_sz;
@@ -2492,6 +3392,8 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
             SegPool pool;
             pool.src = s; pool.sl = sl; pool.n_seg = n_seg; pool.seg_sz = seg_sz;
             pool.jobs = jobs; pool.next = 0; pool.mo = mo;
+            pool.no_bwt = (ra || block_mixed) ? 1 : no_bwt;
+            pool.no_lz  = (ra || block_mixed) ? 0 : 1;
             pthread_mutex_init(&pool.mtx, NULL);
             int made = 0;
             for (int i = 0; i < nthr; i++)
@@ -2505,7 +3407,7 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
             for (size_t k = 0; k < n_seg; k++) {
                 if (jobs[k].rc != 0 || jobs[k].outlen > (size_t)(*dl - (op - d))) {
                     for (size_t j = 0; j < n_seg; j++) free(bufs[j]);
-                    free(bufs); free(jobs); free(hexbuf); return -1;
+                    free(bufs); free(jobs); free(pre_ref); free(hexbuf); return -1;
                 }
                 lenp[k * 4 + 0] = (uint8_t)(jobs[k].outlen & 0xFF);
                 lenp[k * 4 + 1] = (uint8_t)((jobs[k].outlen >> 8) & 0xFF);
@@ -2517,13 +3419,15 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
             for (size_t j = 0; j < n_seg; j++) free(bufs[j]);
             free(bufs); free(jobs);
         } else {
+            int seg_no_bwt = (ra || block_mixed) ? 1 : no_bwt;
+            int seg_no_lz  = (ra || block_mixed) ? 0 : 1;
             for (size_t k = 0; k < n_seg; k++) {
                 size_t seg_off = k * seg_sz;
                 size_t seg_len = sl - seg_off;
                 if (seg_len > seg_sz) seg_len = seg_sz;
                 size_t clen = (size_t)(*dl - (op - d));
-                if (cpenc_compress_impl(s + seg_off, seg_len, op, &clen, mo, 0, 1) != 0) {
-                    free(hexbuf); return -1;
+                if (cpenc_compress_impl(s + seg_off, seg_len, op, &clen, mo, seg_no_bwt, seg_no_lz) != 0) {
+                    free(pre_ref); free(hexbuf); return -1;
                 }
                 lenp[k * 4 + 0] = (uint8_t)(clen & 0xFF);
                 lenp[k * 4 + 1] = (uint8_t)((clen >> 8) & 0xFF);
@@ -2556,10 +3460,18 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
          * per-segment structure to preserve, and its reads stay whole-block
          * (which such a block decodes quickly: the payload is a repeat
          * reference, not megabytes of literals). */
-        if (!no_lz && !hex_mode) {
+        if (!no_lz && !hex_mode && !block_mixed) {
             if (!ra) {
-                size_t r = ref_try(s, sl, d, *dl, (size_t)(op - d), mo);
-                if (r) *dl = r;
+                if (pre_ref_ran) {
+                    if (pre_ref && pre_ref_len < *dl) {
+                        memcpy(d, pre_ref, pre_ref_len);
+                        *dl = pre_ref_len;
+                    }
+                    free(pre_ref);
+                } else {
+                    size_t r = ref_try(s, sl, d, *dl, (size_t)(op - d), mo);
+                    if (r) *dl = r;
+                }
             } else {
                 /* ref_try writes the whole block into its destination on a
                  * win, so a candidate that is going to be declined must not
@@ -2595,6 +3507,166 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
      * pass below rebinds `s` to the differenced buffer, and the BWT
      * decode path has no un-diff step.) */
     const uint8_t *s_bwt = s;
+
+    /* Per-segment / block distribution fast-route: when vfeat shows strong
+     * 4-byte repeat structure without pure stride-4 numeric dominance (text,
+     * code, ELF, logs), run REF directly first and skip redundant lag-delta +
+     * stride-transpose + Huffman trial work on a clear win. */
+    int pre_seg_ref_tried = 0;
+    if (no_bwt && !no_lz && !hex_mode && allow_ref && vf_valid && sl >= 4096 &&
+        vf.w >= 0.05 && !(vf.a4 > vf.z + 0.35 && vf.w < 0.25)) {
+        pre_seg_ref_tried = 1;
+        size_t r = ref_try_ex(s_bwt, sl, d, *dl, sl, mo, vf.w >= 0.15);
+        if (r && r * 10 <= sl * 9) {
+            *dl = r;
+            free(hexbuf);
+            return 0;
+        }
+    }
+
+    /* Per-segment / block vfeat direct numeric stride-4 path:
+     * When vfeat confirms strong 4-byte periodic structure and no match/BWT
+     * candidate is needed, skip lag scan, ds(), 4-order histogram, and bitplane. */
+    if (!hex_mode && vf_valid && !allow_ref && (no_bwt || !allow_bwt) &&
+        sl >= 4096 && vf.a4 > vf.z + 0.35 && (sl % 4) == 0) {
+        const size_t gs = sl / 4;
+        uint8_t *trans = malloc(sl);
+        if (trans) {
+            tr(s, trans, sl, 4);
+            uint8_t *out = d + CPENC_HEADER_SIZE + 1 + 4;
+            uint8_t *edd = d + *dl;
+            if (out <= edd) {
+                d[CPENC_HEADER_SIZE] = CPENC_LAG_NONE;
+                uint8_t *ordp = d + CPENC_HEADER_SIZE + 1;
+                int ok_fast = 1;
+                for (int g = 0; g < 4 && ok_fast; g++) {
+                    uint8_t *gp = trans + (size_t)g * gs;
+                    /* 1-pass check order-0 vs order-1 on 4KB sample */
+                    size_t smp = gs < 4096 ? gs : 4096;
+                    uint32_t h0[256] = {0}, h1[256] = {0};
+                    uint8_t prev = 0;
+                    for (size_t i2 = 0; i2 < smp; i2++) {
+                        uint8_t a0 = gp[i2];
+                        uint8_t a1 = (uint8_t)(a0 - (i2 ? prev : 0));
+                        h0[a0]++; h1[a1]++; prev = a0;
+                    }
+                    int bo = (fq_ent(h1, smp) < fq_ent(h0, smp) - 0.3) ? 1 : 0;
+                    ordp[g] = (uint8_t)bo;
+                    if (bo) de(gp, gs, 1);
+                    uint32_t fq[256];
+                    freq256(gp, gs, fq);
+                    int nz = 0;
+                    for (int i2 = 0; i2 < 256; i2++) if (fq[i2]) nz++;
+                    uint8_t tag = 3;
+                    size_t sz_best = 4 + gs;
+                    if (nz <= 1) { tag = 0; }
+                    else {
+                        uint32_t *f_runs = NULL; uint8_t *f_vls = NULL, *f_r8 = NULL;
+                        size_t f_nv = 0, f_nr8 = 0, f_sz_rle = 0;
+                        int f_st_r = 0, f_st_v = 0;
+                        if (fq[0] > (uint32_t)(gs * 3 / 4) && gs >= 64) {
+                            if (rle_build(gp, gs, &f_runs, &f_vls, &f_nv, &f_r8, &f_nr8, &f_sz_rle, &f_st_r, &f_st_v) == 0 && f_sz_rle < sz_best) {
+                                tag = 4; sz_best = f_sz_rle;
+                            } else {
+                                free(f_r8); free(f_runs); free(f_vls); f_r8 = NULL; f_runs = NULL; f_vls = NULL;
+                                size_t sz_h = huff_size_exact(gp, gs, fq);
+                                if (sz_h < sz_best) { tag = 2; sz_best = sz_h; }
+                            }
+                        } else {
+                            size_t sz_h = huff_size_exact(gp, gs, fq);
+                            if (sz_h < sz_best) { tag = 2; sz_best = sz_h; }
+                            if (fq[0] > (uint32_t)gs / 2 && gs >= 64) {
+                                if (rle_build(gp, gs, &f_runs, &f_vls, &f_nv, &f_r8, &f_nr8, &f_sz_rle, &f_st_r, &f_st_v) == 0) {
+                                    if (f_sz_rle < sz_best) { tag = 4; sz_best = f_sz_rle; }
+                                    else { free(f_r8); free(f_runs); free(f_vls); f_r8 = NULL; f_runs = NULL; f_vls = NULL; }
+                                }
+                            }
+                        }
+                        if (tag == 4) {
+                            if (out >= edd) { free(f_r8); free(f_runs); free(f_vls); ok_fast = 0; break; }
+                            *out++ = 4;
+                            /* Emit runs + vals sub-blocks inline */
+                            const uint8_t *sb_arr[2] = { f_r8, f_vls };
+                            size_t sb_len[2] = { f_nr8, f_nv };
+                            int sb_st[2] = { f_st_r, f_st_v };
+                            for (int p2 = 0; p2 < 2 && ok_fast; p2++) {
+                                const uint8_t *sb = sb_arr[p2]; size_t sn = sb_len[p2]; int st2 = sb_st[p2];
+                                uint32_t sq[256] = {0}; for (size_t k = 0; k < sn; k++) sq[sb[k]]++;
+                                int snz = 0; for (int i2 = 0; i2 < 256; i2++) if (sq[i2]) snz++;
+                                if (out >= edd) { ok_fast = 0; break; }
+                                *out++ = (uint8_t)st2;
+                                if (st2 == 0) {
+                                    uint8_t val = 0; for (int i2 = 0; i2 < 256; i2++) if (sq[i2]) { val = (uint8_t)i2; break; }
+                                    if (out + 6 > edd) { ok_fast = 0; break; }
+                                    *out++ = sn & 0xFF; *out++ = (sn >> 8) & 0xFF; *out++ = (sn >> 16) & 0xFF; *out++ = sn >> 24;
+                                    *out++ = val; *out++ = (uint8_t)(snz - 1);
+                                } else if (st2 == 4) {
+                                    if (sub5_encode(&out, edd, sb, sn, sq) != 0) { ok_fast = 0; break; }
+                                } else if (st2 == 1) {
+                                    int rb = 1; while ((1 << rb) < snz && rb < HUFF_MAX) rb++;
+                                    uint8_t lut[256], rev[256] = {0}; int li = 0;
+                                    for (int i2 = 0; i2 < 256 && li < snz; i2++) if (sq[i2]) { lut[li] = (uint8_t)i2; rev[i2] = (uint8_t)li; li++; }
+                                    size_t need = 6 + (size_t)snz + sn * (size_t)rb / 8 + 1;
+                                    if ((size_t)(edd - out) < need) { ok_fast = 0; break; }
+                                    *out++ = sn & 0xFF; *out++ = (sn >> 8) & 0xFF; *out++ = (sn >> 16) & 0xFF; *out++ = sn >> 24;
+                                    *out++ = (uint8_t)(snz - 1);
+                                    for (int i2 = 0; i2 < snz; i2++) *out++ = lut[i2];
+                                    uint64_t eb = 0; int ec = 0;
+                                    for (size_t k = 0; k < sn; k++) { eb |= (uint64_t)rev[sb[k]] << ec; ec += rb; while (ec >= 8) { *out++ = (uint8_t)(eb & 0xFF); eb >>= 8; ec -= 8; } }
+                                    if (ec > 0) *out++ = (uint8_t)(eb & 0xFF);
+                                } else if (st2 == 2) {
+                                    uint8_t lens[256]; uint16_t code[256]; uint8_t bits[256];
+                                    hlens(sq, lens); hcodes(lens, code, bits);
+                                    uint32_t used = h_enc(sb, sn, lens, code, bits, out, (size_t)(edd - out));
+                                    if (used == 0 || (size_t)(edd - out) < used) { ok_fast = 0; break; }
+                                    out += used;
+                                } else {
+                                    if ((size_t)(edd - out) < 4 + sn) { ok_fast = 0; break; }
+                                    *out++ = sn & 0xFF; *out++ = (sn >> 8) & 0xFF; *out++ = (sn >> 16) & 0xFF; *out++ = sn >> 24;
+                                    memcpy(out, sb, sn); out += sn;
+                                }
+                            }
+                            free(f_r8); free(f_runs); free(f_vls);
+                            continue;
+                        }
+                    }
+                    if (out >= edd) { ok_fast = 0; break; }
+                    *out++ = tag;
+                    if (tag == 0) {
+                        uint8_t val = 0;
+                        for (int i2 = 0; i2 < 256; i2++) if (fq[i2]) { val = (uint8_t)i2; break; }
+                        if (out + 6 > edd) { ok_fast = 0; break; }
+                        *out++ = gs & 0xFF; *out++ = (gs >> 8) & 0xFF;
+                        *out++ = (gs >> 16) & 0xFF; *out++ = gs >> 24;
+                        *out++ = val; *out++ = 0;
+                    } else if (tag == 2) {
+                        uint32_t used;
+                        if (huff_segmented(gs)) used = h_enc_seg(gp, gs, out, (size_t)(edd - out));
+                        else {
+                            uint8_t lens[256]; uint16_t code[256]; uint8_t bits[256];
+                            hlens(fq, lens); hcodes(lens, code, bits);
+                            used = h_enc(gp, gs, lens, code, bits, out, (size_t)(edd - out));
+                        }
+                        if (used == 0 || (size_t)(edd - out) < used) { ok_fast = 0; break; }
+                        out += used;
+                    } else {
+                        if ((size_t)(edd - out) < 4 + gs) { ok_fast = 0; break; }
+                        *out++ = gs & 0xFF; *out++ = (gs >> 8) & 0xFF;
+                        *out++ = (gs >> 16) & 0xFF; *out++ = gs >> 24;
+                        memcpy(out, gp, gs); out += gs;
+                    }
+                }
+                if (ok_fast) {
+                    hdr_put((uint8_t*)d, 4, (uint32_t)sl, (uint32_t)(out - (d + CPENC_HEADER_SIZE)));
+                    *dl = (size_t)(out - d);
+                    free(trans);
+                    free(hexbuf);
+                    return 0;
+                }
+            }
+            free(trans);
+        }
+    }
 
     /* v3: lag-delta preprocessing — catches fixed-frame periodicity
      * (log rows, protocol frames, config tables).  Coarse scan (every 16)
@@ -2690,8 +3762,14 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
      * Above 6.0, the high-byte group in a multi-byte format (int16/float16/
      * float32) often shows strong pattern that stride>1 can exploit. */
     if(stride>1&&sl>=1024){
-        double e=ent(s,sl);
-        if(e>=3.0&&e<6.0)stride=1;
+        int strong_stride = vf_valid && !allow_ref && sl >= (256u << 10) &&
+            ((stride == 2 && vf.a2 > vf.z + 0.45) ||
+             (stride == 4 && vf.a4 > vf.z + 0.45) ||
+             (stride == 8 && vf.a8 > vf.z + 0.45));
+        if (!strong_stride) {
+            double e=ent(s,sl);
+            if(e>=3.0&&e<6.0)stride=1;
+        }
     }
 
     if(stride>1&&sl>=256){
@@ -2840,7 +3918,7 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
                     lb += sp_lb < pn_bp ? sp_lb : pn_bp;
                 }
                 if (lb < sz_best) {
-                    size_t sz_bp = bitplane_plan(gp, gs, bcnt_bp, mk_bp);
+                    size_t sz_bp = (no_bwt && no_lz) ? ((size_t)-1) : bitplane_plan(gp, gs, bcnt_bp, mk_bp);
                     if (sz_bp != (size_t)-1 && sz_bp < sz_best) {
                         tag = 6; sz_best = sz_bp;
                     }
@@ -3107,7 +4185,7 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
      * source code and access logs all beat it).
      * Format: [payload], payload = compressed token stream. */
     int lz_won = 0;
-    if (!no_lz && !hex_mode && allow_ref) {
+    if (!no_lz && !hex_mode && allow_ref && !pre_seg_ref_tried) {
         /* Do NOT return on a win: the BWT candidate below still gets to
          * compete against this result.  On source code the reference layer lands between
          * the main path and BWT, and returning here hid BWT's win
@@ -3519,7 +4597,38 @@ static int cpenc_decompress_impl(const void *sv, size_t sl, void *dv, size_t *dl
     uint32_t comp = ld32le(s + 8);
     if (comp < 4 || (size_t)comp > sl - CPENC_HEADER_SIZE) return -1;
     uint32_t want = ld32le(s + CPENC_HEADER_SIZE + comp - 4);
-    if (cpenc_crc32(dv, *dl) != want) return -1;
+    {
+        /* If SEG block and every sub-block is v8+ non-HEX, cpenc_decompress_body
+         * has already verified each segment's bytes against its own CRC trailer.
+         * Combine those verified CRCs algebraically to avoid a second full-RAM scan. */
+        int combined = 0;
+        uint32_t acc = 0;
+        if (s[3] == CPENC_STRIDE_SEG && sl >= CPENC_HEADER_SIZE + 4) {
+            uint32_t n_seg = ld32le(s + CPENC_HEADER_SIZE);
+            size_t body_end = CPENC_HEADER_SIZE + (size_t)comp - 4;
+            if (n_seg >= 1 && body_end >= CPENC_HEADER_SIZE + 4 + (size_t)n_seg * 4) {
+                const uint8_t *lp = s + CPENC_HEADER_SIZE + 4;
+                const uint8_t *sp = lp + (size_t)n_seg * 4;
+                size_t uacc = 0;
+                int ok = 1;
+                for (uint32_t k = 0; k < n_seg; k++) {
+                    uint32_t clen = ld32le(lp + (size_t)k * 4);
+                    if (clen < CPENC_HEADER_SIZE + 4 || (size_t)(sp - s) + clen > body_end) { ok = 0; break; }
+                    if (sp[2] < 8 || sp[3] == CPENC_STRIDE_HEX) { ok = 0; break; }
+                    uint32_t sc = ld32le(sp + 8);
+                    if (sc < 4 || CPENC_HEADER_SIZE + (size_t)sc > clen) { ok = 0; break; }
+                    uint32_t ulen = ld32le(sp + 4);
+                    uint32_t scrc = ld32le(sp + CPENC_HEADER_SIZE + sc - 4);
+                    acc = (k == 0) ? scrc : cpenc_crc32_combine(acc, scrc, ulen);
+                    uacc += ulen;
+                    sp += clen;
+                }
+                if (ok && uacc == *dl) combined = 1;
+            }
+        }
+        uint32_t got = combined ? acc : cpenc_crc32(dv, *dl);
+        if (got != want) return -1;
+    }
     return 0;
 }
 
@@ -3902,14 +5011,29 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
         /* tn comes from the payload: bound it against the output it can
          * possibly produce before it becomes a malloc size. */
         if(!tn || tn > (size_t)h->original_size * 4 + 64) return -1;
-        uint8_t *tok = malloc(tn);
-        if(!tok) return -2;
-        size_t outl = tn;
-        if(cpenc_decompress(rp, pln, tok, &outl) != 0 || outl != tn){
-            free(tok); return -1;
+        int rc;
+        if (rp[3] == CPENC_STRIDE_RAW && pln >= CPENC_HEADER_SIZE + 1 + tn &&
+            rp[CPENC_HEADER_SIZE] == CPENC_LAG_NONE) {
+            /* Zero-copy RAW token stream inside REF (outer v8 CRC covers decoded bytes) */
+            if (rp[2] >= 8) {
+                uint32_t icomp = ld32le(rp + 8);
+                if (icomp < 4 || CPENC_HEADER_SIZE + (size_t)icomp > pln ||
+                    cpenc_crc32(rp + CPENC_HEADER_SIZE + 1, tn) != ld32le(rp + CPENC_HEADER_SIZE + icomp - 4))
+                    return -1;
+            }
+            rc = ref_decode(rp + CPENC_HEADER_SIZE + 1, tn, d, h->original_size);
+        } else {
+            uint8_t sbuf[20480];
+            uint8_t *tok = (tn <= sizeof(sbuf)) ? sbuf : malloc(tn);
+            if (!tok) return -2;
+            size_t outl = tn;
+            if (cpenc_decompress(rp, pln, tok, &outl) != 0 || outl != tn) {
+                if (tok != sbuf) free(tok);
+                return -1;
+            }
+            rc = ref_decode(tok, tn, d, h->original_size);
+            if (tok != sbuf) free(tok);
         }
-        int rc = ref_decode(tok, tn, d, h->original_size);
-        free(tok);
         if(rc != 0) return -1;
         *dl = h->original_size;
         return 0;
@@ -3928,12 +5052,8 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
         /* tn comes from the payload: bound it against the output it can
          * possibly produce before it becomes a malloc size. */
         if(!tn || tn > (size_t)h->original_size * 4 + 64) return -1;
-        uint8_t *tok = malloc(tn);
-        if(!tok) return -2;
-        if(ref_unpack2(pl, pln, tok, tn) != 0){ free(tok); return -1; }
-        int rc = ref_decode(tok, tn, d, h->original_size);
-        free(tok);
-        if(rc != 0) return -1;
+        int rc = ref_decode2(pl, pln, tn, d, h->original_size);
+        if(rc != 0) return rc;
         *dl = h->original_size;
         return 0;
     }
@@ -4343,6 +5463,12 @@ int cpenc_compress(const void *sv, size_t sl, void *dv, size_t *dl, int mo) {
 int cpenc_compress_ex(const void *sv, size_t sl, void *dv, size_t *dl, int mo,
                       unsigned flags) {
     int save = t_enc_ra;
+    if (flags & CPENC_F_SUBSEG) {
+        t_enc_ra = 0;
+        int rc = cpenc_compress_impl(sv, sl, dv, dl, mo, 1, 0);
+        t_enc_ra = save;
+        return rc;
+    }
     t_enc_ra = (flags & CPENC_F_RANDOM_ACCESS) ? 1 : 0;
     int rc = cpenc_compress_impl(sv, sl, dv, dl, mo, 0, 0);
     t_enc_ra = save;
