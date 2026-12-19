@@ -26,10 +26,10 @@ cpool.o: cpool.c cpool.h cpenc.h bwt.h
 	cc $(CFLAGS) -c cpool.c -o cpool.o
 
 libcpool_hook.o: libcpool_hook.c cpool.h
-	cc $(CFLAGS) -std=gnu11 -fPIC -c libcpool_hook.c -o libcpool_hook.o
+	cc $(CFLAGS) -std=gnu11 -fno-builtin -fPIC -c libcpool_hook.c -o libcpool_hook.o
 
-libcpool_hook.so: cpenc.o cpool.o libcpool_hook.o
-	cc $(CFLAGS) -std=gnu11 -shared -fPIC -o $@ $^ -lpthread -ldl
+libcpool_hook.so: cpenc.o bwt.o cpool.o libcpool_hook.o
+	cc $(CFLAGS) -std=gnu11 -shared -fPIC -o $@ $^ -lm -lpthread -ldl
 
 test: cpenc.o cpool.o bwt.o test/cpenc_test.c test/cpenc_roundtrip_test.c test/cpenc_capacity_test.c test/cpenc_segment_test.c test/cpool_test.c test/cpool_disk_test.c
 	cc $(CFLAGS) test/cpenc_test.c cpenc.o bwt.o -lm -o test/cpenc_test
