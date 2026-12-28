@@ -406,7 +406,7 @@ static int ds(const uint8_t *p, size_t n) {
  * w is exactly the "f(x1)=f(x2)" statistic: it counts how often two
  * positions of the window vector take the same value.  All of this is
  * O(n) counting on a bounded sample, with no histogram and no trial. */
-typedef struct { double z, a1, a2, a4, a8, w, lr, lr16, lr32, cover, ap1, ap2, rsim, rdup, dapprox, dshape, ml_short, ml_long; double rho[17]; int kbest; double drho; } VFeat;
+typedef struct { double z, a1, a2, a4, a8, w, lr, lr16, lr32, cover, ap1, ap2, rsim, rdup, dapprox, dshape, ml_short, ml_long; double e0, d4; double rho[17]; int kbest; double drho; } VFeat;
 
 /* with_rho: the lag-k correlation is O(16n) 64-bit multiplies and must not
  * run on the hot path; the match-layer gate needs only w, which costs one
@@ -530,7 +530,10 @@ static void vfeat(const uint8_t *p, size_t n, VFeat *f, int with_rho) {
         }
     }
 
-    if (with_rho) {
+    /* ap2/ap1 are cheap O(k) counts (no multiplies), so they belong to the
+     * default classification path too: they separate REF territory (smooth
+     * near-duplicates, ap1/ap2 both high) from context-heavy text where the
+     * BWT/local model wins (ap1 and ap2 both low). */
     /* ap2: curvature — how often the slope itself barely changes
      * (|k_i - k_{i-1}| <= 2).  BWT needs BOTH this and ap1: a nearly flat
      * level set that also varies slowly is what turns into long MTF runs. */
@@ -559,6 +562,18 @@ static void vfeat(const uint8_t *p, size_t n, VFeat *f, int with_rho) {
         }
         f->ap1 = (double)ap / (double)(k - 1);
     }
+
+    /* Short-range predictability of the sample: byte entropy e0 and the
+     * entropy after a lag-4 delta (d4).  On incrementing numeric tables the
+     * lag-4 delta collapses to a tiny alphabet while the raw bytes look
+     * nearly uniform; a bare stride-4 transpose cannot see that, so the
+     * fast stride-4 path consults e0 - d4 before taking over. */
+    {
+        uint32_t h0[256] = {0}, h4[256] = {0};
+        for (size_t i = 0; i < k; i++) h0[p[i]]++;
+        for (size_t i = 4; i < k; i++) h4[(uint8_t)(p[i] - p[i-4])]++;
+        f->e0 = fq_ent(h0, k);
+        f->d4 = fq_ent(h4, k - 4);
     }
 
     if (with_rho) {
@@ -3094,14 +3109,15 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
     VFeat vf; memset(&vf, 0, sizeof(vf));
     int vf_valid = 0;
     if (!(no_bwt && no_lz) && (!getenv("CPENC_NO_GATE") || getenv("CPENC_VFEAT"))) {
-        vfeat(s, sl, &vf, getenv("CPENC_VFEAT") || getenv("CPENC_CHOOSE"));
+        int vf_deep = getenv("CPENC_VFEAT") || getenv("CPENC_CHOOSE");
+        vfeat(s, sl, &vf, vf_deep);
         vf_valid = 1;
         if (getenv("CPENC_VFEAT"))
             fprintf(stderr, "VFEAT n=%zu z=%.3f a2=%.3f a4=%.3f a8=%.3f w=%.4f "
-                    "r1=%.3f r2=%.3f r4=%.3f r8=%.3f r16=%.3f kbest=%d drho=%.3f lr=%.4f lr16=%.4f lr32=%.4f cover=%.3f ap1=%.3f ap2=%.3f rsim=%.3f rdup=%.3f dapprox=%.3f dshape=%.3f ms=%.3f ml=%.3f\n",
+                    "r1=%.3f r2=%.3f r4=%.3f r8=%.3f r16=%.3f kbest=%d drho=%.3f lr=%.4f lr16=%.4f lr32=%.4f cover=%.3f ap1=%.3f ap2=%.3f rsim=%.3f rdup=%.3f dapprox=%.3f dshape=%.3f ms=%.3f ml=%.3f e0=%.3f d4=%.3f\n",
                     sl, vf.z, vf.a2, vf.a4, vf.a8, vf.w,
                     vf.rho[1], vf.rho[2], vf.rho[4], vf.rho[8], vf.rho[16],
-                    vf.kbest, vf.drho, vf.lr, vf.lr16, vf.lr32, vf.cover, vf.ap1, vf.ap2, vf.rsim, vf.rdup, vf.dapprox, vf.dshape, vf.ml_short, vf.ml_long);
+                    vf.kbest, vf.drho, vf.lr, vf.lr16, vf.lr32, vf.cover, vf.ap1, vf.ap2, vf.rsim, vf.rdup, vf.dapprox, vf.dshape, vf.ml_short, vf.ml_long, vf.e0, vf.d4);
         allow_ref = vf.w >= 0.005;
         allow_bwt = vf.w >= 0.10;
         if (!allow_ref && !allow_bwt && vf.z < 0.02 && vf.a2 < 0.02 && vf.a4 < 0.02 && vf.a8 < 0.02 &&
@@ -3115,15 +3131,22 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
         }
         /* Threshold rule (fitted on 32 text blocks, 30/32): when both
          * approximation rates are high the block is REF territory, else
-         * BWT.  Exclusive choice = one match layer instead of two. */
-        if (getenv("CPENC_CHOOSE") && allow_ref && allow_bwt) {
-            /* REF -> BWT -> entropy.  Two REF regimes measured: smooth
+         * context/BWT territory (the short-range model).  ap1/ap2 are cheap
+         * O(k) counts now computed on every path, so this runs by default;
+         * the k-rate clause still needs with_rho (CPENC_CHOOSE/VFEAT).
+         * CPENC_NO_CHOOSE restores the old "try both" route for A/B tests.
+         * Exclusive choice = one match layer instead of two. */
+        if (!getenv("CPENC_NO_CHOOSE") && allow_ref && allow_bwt) {
+            /* REF -> context.  Two REF regimes measured: smooth
              * near-duplicates (both approximation rates high) and
              * fixed-width records (k-rate peak at 8, as in ELF).  Blocks
              * near the boundary run both candidates. */
             int ref_conf = (vf.ap1 >= 0.241 && vf.ap2 >= 0.129) ||
-                           (vf.kbest == 8 && vf.drho >= 0.10);
-            int bwt_conf = (vf.ap1 <= 0.200 || vf.ap2 <= 0.085);
+                           (vf_deep && vf.kbest == 8 && vf.drho >= 0.10);
+            /* Both rates must be low: a periodic line such as a log record
+             * has ap1~0.19 but ap2~0.085 and wants REF, while word-salad
+             * text (ap1~0.19, ap2~0.05) wants the context model. */
+            int bwt_conf = (vf.ap1 <= 0.200 && vf.ap2 <= 0.070);
             if (ref_conf) allow_bwt = 0;
             else if (bwt_conf) allow_ref = 0;
         }
@@ -3526,9 +3549,14 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
 
     /* Per-segment / block vfeat direct numeric stride-4 path:
      * When vfeat confirms strong 4-byte periodic structure and no match/BWT
-     * candidate is needed, skip lag scan, ds(), 4-order histogram, and bitplane. */
+     * candidate is needed, skip lag scan, ds(), 4-order histogram, and bitplane.
+     * A high a4 alone also matches incrementing numeric tables whose lag-4
+     * delta collapses far below the raw byte entropy (structured u32:
+     * e0~7.5, d4~1.5, full lag/bitplane path 519x vs 15x through this
+     * shortcut); require the delta not to buy much before skipping. */
     if (!hex_mode && vf_valid && !allow_ref && (no_bwt || !allow_bwt) &&
-        sl >= 4096 && vf.a4 > vf.z + 0.35 && (sl % 4) == 0) {
+        sl >= 4096 && vf.a4 > vf.z + 0.35 && (vf.e0 - vf.d4) < 1.5 &&
+        (sl % 4) == 0) {
         const size_t gs = sl / 4;
         uint8_t *trans = malloc(sl);
         if (trans) {
