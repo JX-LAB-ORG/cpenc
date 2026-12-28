@@ -3552,19 +3552,30 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
      * candidate is needed, skip lag scan, ds(), 4-order histogram, and bitplane.
      * A high a4 alone also matches incrementing numeric tables whose lag-4
      * delta collapses far below the raw byte entropy (structured u32:
-     * e0~7.5, d4~1.5, full lag/bitplane path 519x vs 15x through this
-     * shortcut); require the delta not to buy much before skipping. */
+     * e0~7.5, d4~1.5).  On those blocks a cheap lag-4 delta before the
+     * transpose keeps the fast path and restores the ratio (519x vs 15x);
+     * when the delta buys little the block goes out byte-for-byte as before. */
     if (!hex_mode && vf_valid && !allow_ref && (no_bwt || !allow_bwt) &&
-        sl >= 4096 && vf.a4 > vf.z + 0.35 && (vf.e0 - vf.d4) < 1.5 &&
-        (sl % 4) == 0) {
+        sl >= 4096 && vf.a4 > vf.z + 0.35 && (sl % 4) == 0) {
         const size_t gs = sl / 4;
+        int use_lag4 = (vf.e0 - vf.d4) >= 1.5;
         uint8_t *trans = malloc(sl);
+        uint8_t *lagbuf = NULL;
+        if (trans && use_lag4) {
+            lagbuf = malloc(sl);
+            if (lagbuf) {
+                for (size_t i = 0; i < 4 && i < sl; i++) lagbuf[i] = s[i];
+                for (size_t i = 4; i < sl; i++) lagbuf[i] = (uint8_t)(s[i] - s[i - 4]);
+            } else {
+                use_lag4 = 0;
+            }
+        }
         if (trans) {
-            tr(s, trans, sl, 4);
+            tr(use_lag4 ? lagbuf : s, trans, sl, 4);
             uint8_t *out = d + CPENC_HEADER_SIZE + 1 + 4;
             uint8_t *edd = d + *dl;
             if (out <= edd) {
-                d[CPENC_HEADER_SIZE] = CPENC_LAG_NONE;
+                d[CPENC_HEADER_SIZE] = use_lag4 ? 4 : CPENC_LAG_NONE;
                 uint8_t *ordp = d + CPENC_HEADER_SIZE + 1;
                 int ok_fast = 1;
                 for (int g = 0; g < 4 && ok_fast; g++) {
@@ -3657,6 +3668,26 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
                             free(f_r8); free(f_runs); free(f_vls);
                             continue;
                         }
+                        /* tag 5: single-value dominance — same layout as the
+                         * main path.  A lag-4 delta leaves each group almost
+                         * constant plus a few mismatches (carry positions),
+                         * where binary Huffman wastes a full bit per symbol. */
+                        uint32_t dom = 0, domv = 0;
+                        for (int i2 = 0; i2 < 256; i2++)
+                            if (fq[i2] > dom) { dom = fq[i2]; domv = (uint32_t)i2; }
+                        if (dom > (uint32_t)gs - gs / 10 && dom < (uint32_t)gs &&
+                            gs >= 1024) {
+                            size_t sz_c = 6;
+                            uint32_t prev = 0; int first = 1;
+                            for (size_t i2 = 0; i2 < gs; i2++)
+                                if (gp[i2] != (uint8_t)domv) {
+                                    uint32_t pos = (uint32_t)i2;
+                                    uint32_t enc = first ? pos : (pos - prev - 1);
+                                    first = 0; prev = pos;
+                                    sz_c += (size_t)leb_len(enc) + 1;
+                                }
+                            if (sz_c < sz_best) { tag = 5; sz_best = sz_c; }
+                        }
                     }
                     if (out >= edd) { ok_fast = 0; break; }
                     *out++ = tag;
@@ -3677,6 +3708,31 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
                         }
                         if (used == 0 || (size_t)(edd - out) < used) { ok_fast = 0; break; }
                         out += used;
+                    } else if (tag == 5) {
+                        /* const + exceptions: [val u16][nex u32][gap LEB][val] */
+                        uint32_t domv2 = 0, dom2 = 0;
+                        for (int i2 = 0; i2 < 256; i2++)
+                            if (fq[i2] > dom2) { dom2 = fq[i2]; domv2 = (uint32_t)i2; }
+                        uint32_t nex = (uint32_t)gs - dom2;
+                        if (out + 6 > edd) { ok_fast = 0; break; }
+                        *out++ = (uint8_t)(domv2 & 0xFF);
+                        *out++ = (uint8_t)(domv2 >> 8);
+                        *out++ = nex & 0xFF; *out++ = (nex >> 8) & 0xFF;
+                        *out++ = (nex >> 16) & 0xFF; *out++ = nex >> 24;
+                        uint32_t prev = 0; int first = 1;
+                        for (size_t i2 = 0; i2 < gs; i2++) {
+                            if (gp[i2] == (uint8_t)domv2) continue;
+                            uint32_t pos = (uint32_t)i2;
+                            uint32_t enc = first ? pos : (pos - prev - 1);
+                            first = 0; prev = pos;
+                            uint8_t lb[4]; int ln = 0;
+                            do { lb[ln++] = (uint8_t)(enc & 0x7F); enc >>= 7;
+                                 if (enc) lb[ln - 1] |= 0x80; } while (enc);
+                            if ((size_t)(edd - out) < (size_t)ln + 1) { ok_fast = 0; break; }
+                            for (int b2 = 0; b2 < ln; b2++) *out++ = lb[b2];
+                            *out++ = gp[i2];
+                        }
+                        if (!ok_fast) break;
                     } else {
                         if ((size_t)(edd - out) < 4 + gs) { ok_fast = 0; break; }
                         *out++ = gs & 0xFF; *out++ = (gs >> 8) & 0xFF;
@@ -3687,12 +3743,16 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
                 if (ok_fast) {
                     hdr_put((uint8_t*)d, 4, (uint32_t)sl, (uint32_t)(out - (d + CPENC_HEADER_SIZE)));
                     *dl = (size_t)(out - d);
+                    free(lagbuf);
                     free(trans);
                     free(hexbuf);
                     return 0;
                 }
             }
+            free(lagbuf);
             free(trans);
+        } else {
+            free(lagbuf);
         }
     }
 
