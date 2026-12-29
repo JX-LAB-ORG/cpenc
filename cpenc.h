@@ -9,7 +9,7 @@ extern "C" {
 
 /* ─── CPEnc block header (12 + stride bytes + optional CRC) ──── */
 #define CPENC_MAGIC   0x4350   /* 'CP' */
-#define CPENC_VERSION 9        /* what each version added:
+#define CPENC_VERSION 10       /* what each version added:
                                 * v2: stride remainder bytes in stream;
                                 * v3: 1 lag byte before orders (lag delta);
                                 * v4: stride 0xFE = hex-ascii to binary layer;
@@ -26,7 +26,10 @@ extern "C" {
                                 *     carries its own.  A v8 block with a
                                 *     missing or mismatched CRC is refused.
                                 *     v1-v7 blocks have no trailer and decode
-                                *     without verification. */
+                                *     without verification;
+                                * v10: stride 0xF7 = 3D Morton octree
+                                *     context-bucket model (MTF+RLE0, range
+                                *     coded). */
 #define CPENC_STRIDE_RAW 0xFF  /* RAW passthrough stride */
 #define CPENC_STRIDE_HEX 0xFE  /* hex-ascii text: 2:1 to binary + sep table */
 #define CPENC_STRIDE_SEG 0xFD  /* segmented: per-segment lag+stride */
@@ -41,6 +44,10 @@ extern "C" {
 #define CPENC_STRIDE_REF2 0xFA /* reference layer v2: the token stream split
                                  * into columnar sub-streams, one compressor
                                  * model each (source-code win) */
+#define CPENC_STRIDE_OCT 0xF7  /* v10: 3D Morton octree over the preceding
+                                 * 3 bytes as (x,y,z); leaf buckets are
+                                 * reordered, MTF+RLE0+range coded.  O(N),
+                                 * no suffix sort; competes with BWT. */
 /* Reference layer: run it when this fraction of spread 16-byte windows
  * repeat, even if the head sample looked unmatchable. */
 #define REF_DUP_MIN 0.10

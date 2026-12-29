@@ -196,6 +196,14 @@ static uint32_t crc32_pclmul(const uint8_t *b, size_t n, uint32_t crc) {
 }
 #endif
 
+#if defined(__aarch64__) && defined(__clang__)
+#define CPENC_CRC32X(c, w) __builtin_arm_crc32d((c), (w))
+#define CPENC_CRC32B(c, b) __builtin_arm_crc32b((c), (b))
+#elif defined(__aarch64__) && defined(__GNUC__)
+#define CPENC_CRC32X(c, w) __builtin_aarch64_crc32x((c), (w))
+#define CPENC_CRC32B(c, b) __builtin_aarch64_crc32b((c), (b))
+#endif
+
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("+crc")))
 static uint32_t crc32_arm64(const uint8_t *b, size_t n, uint32_t c) {
@@ -209,9 +217,9 @@ static uint32_t crc32_arm64(const uint8_t *b, size_t n, uint32_t c) {
             memcpy(&w0, b0 + i, 8);
             memcpy(&w1, b1 + i, 8);
             memcpy(&w2, b2 + i, 8);
-            c0 = __builtin_aarch64_crc32x(c0, w0);
-            c1 = __builtin_aarch64_crc32x(c1, w1);
-            c2 = __builtin_aarch64_crc32x(c2, w2);
+            c0 = CPENC_CRC32X(c0, w0);
+            c1 = CPENC_CRC32X(c1, w1);
+            c2 = CPENC_CRC32X(c2, w2);
         }
         c = crc32_shift_zeros(c0, blk) ^ c1;
         c = crc32_shift_zeros(c, blk) ^ c2;
@@ -220,10 +228,10 @@ static uint32_t crc32_arm64(const uint8_t *b, size_t n, uint32_t c) {
     }
     while (n >= 8) {
         uint64_t w; memcpy(&w, b, 8);
-        c = __builtin_aarch64_crc32x(c, w);
+        c = CPENC_CRC32X(c, w);
         b += 8; n -= 8;
     }
-    while (n--) c = __builtin_aarch64_crc32b(c, *b++);
+    while (n--) c = CPENC_CRC32B(c, *b++);
     return c;
 }
 #endif
@@ -2847,16 +2855,23 @@ static size_t rle2_dec(const uint8_t *in, size_t m, uint8_t *out, size_t n) {
         if (k >= m) return 0;
         uint8_t b = in[k++];
         if (b <= 1) {
-            int32_t es = -1; uint32_t N = 1; int have = 0;
+            /* The run length is accumulated in 64 bits and rejected as soon
+             * as it exceeds what is left: the old int32_t addition hit
+             * signed-overflow UB (caught by UBSan) before the es<0 check. */
+            int64_t es = -1; uint64_t N = 1; int have = 0;
+            uint64_t rem = (uint64_t)(n - i) + 1;
             for (;;) {
-                es += (b == 0) ? (int32_t)N : (int32_t)(2 * N);
+                if (N > rem) return 0;
+                uint64_t add = (b == 0) ? N : 2 * N;
+                if (add > rem) return 0;
+                es += (int64_t)add;
                 N <<= 1;
                 if (k >= m) break;
                 b = in[k++];
                 if (b > 1) { have = 1; break; }
             }
             es++;
-            if (es < 0 || (size_t)es > n - i) return 0;
+            if (es < 0 || (uint64_t)es > n - i) return 0;
             memset(out + i, 0, (size_t)es);
             i += (size_t)es;
             if (!have) { if (i != n) return 0; break; }
@@ -2888,16 +2903,21 @@ static size_t rle2_mtf_dec(const uint8_t *in, size_t m, uint8_t *out, size_t n) 
         if (k >= m) return 0;
         uint8_t b = in[k++];
         if (b <= 1) {
-            int32_t es = -1; uint32_t N = 1; int have = 0;
+            /* 64-bit accumulation with an early bound: see rle2_dec(). */
+            int64_t es = -1; uint64_t N = 1; int have = 0;
+            uint64_t rem = (uint64_t)(n - i) + 1;
             for (;;) {
-                es += (b == 0) ? (int32_t)N : (int32_t)(2 * N);
+                if (N > rem) return 0;
+                uint64_t add = (b == 0) ? N : 2 * N;
+                if (add > rem) return 0;
+                es += (int64_t)add;
                 N <<= 1;
                 if (k >= m) break;
                 b = in[k++];
                 if (b > 1) { have = 1; break; }
             }
             es++;
-            if (es < 0 || (size_t)es > n - i) return 0;
+            if (es < 0 || (uint64_t)es > n - i) return 0;
             memset(out + i, st[0], (size_t)es);   /* rank 0 is a no-op move */
             i += (size_t)es;
             if (!have) { if (i != n) return 0; break; }
@@ -2954,6 +2974,764 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
  * CPENC_V7=1 (compatibility testing) leaves the stream at version 7 with no
  * trailer, which every reader since v1 accepts.  It is read per call rather
  * than cached so a test can toggle it inside one process. */
+/* ── v10: 3D Morton octree context-bucket model (stride 0xF7) ──────
+ * The "3D" model here is spatial, not a byte-context table: each byte
+ * position i>=3 gives a 3D point made from the three preceding bytes,
+ * x=s[i-1], y=s[i-2], z=s[i-3] (8-bit coordinates, 24-bit Morton key).
+ * An adaptive octree (Morton/binary split on the coordinate bits) over
+ * the observed points stops at leaves with <= T bytes; those leaves are
+ * the buckets.  The encoder scatters the following bytes into buckets
+ * (FIFO order) in O(N), compresses the octree structure + leaf counts
+ * with adaptive range coding, then codes the reordered stream with
+ * MTF + zero-run RLE + adaptive rank/run models.  No suffix sort and no
+ * MTF/RLE2/Huffman BWT backend.  Decoding walks the same 3D tree using
+ * the already-restored bytes and consumes each leaf's pointer in O(N).
+ * Raw payload: [3 seed bytes][range-coded tree/counts + MTF/RLE0 data].
+ */
+/* ---------- range coder ---------- */
+typedef struct { uint8_t *buf; size_t pos,cap; uint64_t low; uint32_t range; uint8_t cache; uint64_t cache_size; } RcEnc;
+static void rce_init(RcEnc*e,uint8_t*b,size_t cap){e->buf=b;e->pos=0;e->cap=cap;e->low=0;e->range=0xFFFFFFFFu;e->cache=0;e->cache_size=1;}
+static inline void rce_shift(RcEnc*e){
+    if((e->low>>32)!=0 || (uint32_t)e->low<0xFF000000u){
+        uint8_t temp=e->cache;
+        do{ uint8_t bt=(uint8_t)(temp+(uint8_t)(e->low>>32)); if(e->pos<e->cap)e->buf[e->pos++]=bt; else e->pos++; temp=0xFF; }while(--e->cache_size);
+        e->cache=(uint8_t)(e->low>>24);
+    }
+    e->cache_size++;
+    e->low=(uint64_t)((uint32_t)e->low<<8);
+}
+static inline void rce_sym(RcEnc*e,uint32_t cum,uint32_t freq,uint32_t tot){
+    e->range/=tot; e->low+=(uint64_t)cum*e->range; e->range*=freq;
+    while(e->range<(1u<<24)){ e->range<<=8; rce_shift(e); }
+}
+static inline void rce_bit(RcEnc*e,int bit){ rce_sym(e,(uint32_t)bit,1,2); }
+static size_t rce_flush(RcEnc*e){ for(int i=0;i<5;i++)rce_shift(e); return e->pos<=e->cap?e->pos:0; }
+typedef struct { const uint8_t*buf; size_t pos,len; uint32_t code,range; } RcDec;
+static inline uint8_t rcd_byte(RcDec*d){return d->pos<d->len?d->buf[d->pos++]:0;}
+static void rcd_init(RcDec*d,const uint8_t*b,size_t len){d->buf=b;d->pos=0;d->len=len;d->range=0xFFFFFFFFu;d->code=0;for(int i=0;i<5;i++)d->code=(d->code<<8)|rcd_byte(d);}
+static inline uint32_t rcd_get(RcDec*d,uint32_t tot){d->range/=tot;uint32_t v=d->code/d->range;return v<tot?v:tot-1;}
+static inline void rcd_upd(RcDec*d,uint32_t cum,uint32_t freq){d->code-=cum*d->range;d->range*=freq;while(d->range<(1u<<24)){d->code=(d->code<<8)|rcd_byte(d);d->range<<=8;}}
+static inline int rcd_bit(RcDec*d){uint32_t b=rcd_get(d,2);rcd_upd(d,b,1);return (int)b;}
+
+/* ---------- small adaptive symbol model (linear cum; n<=32) ---------- */
+typedef struct { uint32_t c[32]; uint32_t tot; int n; } SmallModel;
+static void sm_init(SmallModel*m,int n){ m->n=n; m->tot=n; for(int i=0;i<n;i++)m->c[i]=1; }
+static inline void sm_update(SmallModel*m,int s){
+    m->c[s]++; m->tot++;
+    if(m->tot>=16384){ m->tot=0; for(int i=0;i<m->n;i++){ m->c[i]=(m->c[i]+1)>>1; m->tot+=m->c[i]; } }
+}
+static void sm_enc(SmallModel*m,RcEnc*rc,int s){
+    uint32_t cum=0; for(int i=0;i<s;i++)cum+=m->c[i];
+    rce_sym(rc,cum,m->c[s],m->tot); sm_update(m,s);
+}
+static int sm_dec(SmallModel*m,RcDec*rc){
+    uint32_t target=rcd_get(rc,m->tot), cum=0; int s=0;
+    for(;s<m->n;s++){ if(target<cum+m->c[s])break; cum+=m->c[s]; }
+    if(s>=m->n) return -1;
+    rcd_upd(rc,cum,m->c[s]); sm_update(m,s); return s;
+}
+
+/* ---------- octree ---------- */
+static inline uint32_t spread3(uint32_t v){
+    // 8-bit -> bits at 0,3,..,21
+    v=(v|(v<<16))&0x030000FFu; v=(v|(v<<8))&0x0300F00Fu; v=(v|(v<<4))&0x030C30C3u; v=(v|(v<<2))&0x09249249u; return v;
+}
+static inline uint32_t morton24(uint8_t x,uint8_t y,uint8_t z){ // x=b[i-1], y=b[i-2], z=b[i-3]
+    return spread3(x) | (spread3(y)<<1) | (spread3(z)<<2);
+}
+typedef struct { uint32_t pid, cnt, leaf; } Ent;
+static int cmp_ent(const void*a,const void*b){ uint32_t x=((const Ent*)a)->pid,y=((const Ent*)b)->pid; return (x>y)-(x<y); }
+
+typedef struct { uint32_t first_edge; uint32_t leaf_id; uint8_t mask; } Node;
+typedef struct {
+    Node *nodes; uint32_t nn, ncap;
+    uint32_t *edges; uint32_t ne, ecap;
+    uint32_t *leaf_cnt; uint32_t nl, lcap;
+} Tree;
+static int tree_init(Tree*t){ memset(t,0,sizeof *t); t->ncap=1024; t->nodes=malloc(t->ncap*sizeof(Node)); t->ecap=1024; t->edges=malloc(t->ecap*sizeof(uint32_t)); t->lcap=1024; t->leaf_cnt=malloc(t->lcap*sizeof(uint32_t)); return t->nodes&&t->edges&&t->leaf_cnt?0:-1; }
+static void tree_free(Tree*t){ free(t->nodes);free(t->edges);free(t->leaf_cnt); }
+static int tree_newnode(Tree*t,uint32_t*out){
+    if(t->nn==t->ncap){ uint32_t nc=t->ncap*2; Node*p=realloc(t->nodes,nc*sizeof(Node)); if(!p)return -1; t->nodes=p;t->ncap=nc; }
+    uint32_t id=t->nn++; t->nodes[id].first_edge=0; t->nodes[id].leaf_id=0xFFFFFFFFu; t->nodes[id].mask=0; *out=id; return 0;
+}
+static int tree_newleaf(Tree*t,uint32_t total,uint32_t*out){
+    if(t->nl==t->lcap){ uint32_t nc=t->lcap*2; uint32_t*p=realloc(t->leaf_cnt,nc*sizeof(uint32_t)); if(!p)return -1; t->leaf_cnt=p;t->lcap=nc; }
+    uint32_t id=t->nl++; t->leaf_cnt[id]=total; *out=id; return 0;
+}
+static int tree_reserve_edges(Tree*t,uint32_t k,uint32_t*base){
+    if(t->ne+k>t->ecap){ uint32_t nc=t->ecap; while(nc<t->ne+k)nc*=2; uint32_t*p=realloc(t->edges,nc*sizeof(uint32_t)); if(!p)return -1; t->edges=p;t->ecap=nc; }
+    *base=t->ne; t->ne+=k; return 0;
+}
+
+typedef struct { Tree tr; uint32_t T; int shared; } BuildCtx;
+static uint32_t build_node(BuildCtx*bc, Ent*ents, uint64_t*pref, uint32_t lo, uint32_t hi, int depth, uint32_t*leaf_id_out){
+    uint32_t total=(uint32_t)(pref[hi]-pref[lo]);
+    uint32_t idx; if(tree_newnode(&bc->tr,&idx)!=0) return 0xFFFFFFFFu;
+    if(depth==8 || total<=bc->T){
+        if(hi-lo>1) bc->shared=1;
+        uint32_t lid; if(tree_newleaf(&bc->tr,total,&lid)!=0)return 0xFFFFFFFFu;
+        bc->tr.nodes[idx].leaf_id=lid; bc->tr.nodes[idx].mask=0;
+        for(uint32_t k=lo;k<hi;k++) ents[k].leaf=lid;
+        if(leaf_id_out)*leaf_id_out=lid;
+        return idx;
+    }
+    int shift=21-3*depth;
+    uint32_t parts[8][2]; uint32_t mask=0;
+    int cur=-1;
+    for(uint32_t k=lo;k<hi;k++){
+        int o=(int)((ents[k].pid>>shift)&7u);
+        if(o!=cur){
+            if(cur>=0) parts[cur][1]=k;
+            cur=o; parts[o][0]=k;
+        }
+        mask|=1u<<o;
+    }
+    if(cur>=0) parts[cur][1]=hi;
+    // collect present octants in ascending order
+    uint32_t octs[8]; int nc=0;
+    for(int o=0;o<8;o++) if(mask>>o&1u) octs[nc++]=(uint32_t)o;
+    uint32_t base; if(tree_reserve_edges(&bc->tr,(uint32_t)nc,&base)!=0) return 0xFFFFFFFFu;
+    bc->tr.nodes[idx].mask=(uint8_t)mask; bc->tr.nodes[idx].leaf_id=0xFFFFFFFFu;
+    bc->tr.nodes[idx].first_edge=base;
+    // need place children in order of octant; bc->tr.nodes may realloc during recursion! store fields locally and rewrite after?
+    // We must be careful: recurse can realloc nodes; don't hold pointer. Set first_edge/mask before recursion is fine via index, but edges data structure indexed base+pos.
+    for(int j=0;j<nc;j++){
+        int o=(int)octs[j]; uint32_t a=parts[o][0], b=parts[o][1];
+        uint32_t cidx=build_node(bc,ents,pref,a,b,depth+1,NULL);
+        if(cidx==0xFFFFFFFFu) return 0xFFFFFFFFu;
+        bc->tr.edges[base+(uint32_t)j]=cidx; // edges may have realloc during recursion; recompute pointer via bc->tr.edges
+    }
+    return idx;
+}
+
+/* tree encode/decode with adaptive models */
+typedef struct {
+    uint16_t mb[9][8][2];
+    SmallModel lc[9];
+} TreeModels;
+static void tm_init(TreeModels*m){
+    for(int d=0;d<9;d++){ for(int c=0;c<8;c++){m->mb[d][c][0]=1;m->mb[d][c][1]=1;} sm_init(&m->lc[d],22); }
+}
+static void enc_mask_bit(TreeModels*m,RcEnc*rc,int depth,int c,int bit){
+    uint16_t *p=m->mb[depth][c]; uint32_t tot=(uint32_t)p[0]+p[1];
+    rce_sym(rc,bit?p[0]:0,p[bit],tot);
+    if(++p[bit],(uint32_t)p[0]+p[1]>=16384){ p[0]=(p[0]+1)>>1; p[1]=(p[1]+1)>>1; }
+}
+static int dec_mask_bit(TreeModels*m,RcDec*rc,int depth,int c){
+    uint16_t *p=m->mb[depth][c]; uint32_t tot=(uint32_t)p[0]+p[1];
+    uint32_t target=rcd_get(rc,tot); int bit=target>=p[0];
+    rcd_upd(rc,bit?p[0]:0,p[bit]);
+    if(++p[bit],(uint32_t)p[0]+p[1]>=16384){ p[0]=(p[0]+1)>>1; p[1]=(p[1]+1)>>1; }
+    return bit;
+}
+static void enc_leaf_count(TreeModels*m,RcEnc*rc,int depth,uint32_t cnt){
+    int b=0; uint32_t v=cnt; while(v>>=1)b++; sm_enc(&m->lc[depth],rc,b);
+    for(int k=b-1;k>=0;k--) rce_bit(rc,(int)((cnt>>k)&1));
+}
+static uint32_t dec_leaf_count(TreeModels*m,RcDec*rc,int depth,int*err){
+    int b=sm_dec(&m->lc[depth],rc); if(b<0||b>21){*err=1;return 0;}
+    uint32_t v=1u<<b;
+    for(int k=b-1;k>=0;k--){ int bit=rcd_bit(rc); v|=(uint32_t)bit<<k; }
+    return v;
+}
+static int encode_tree_node(Tree*tr,uint32_t idx,int depth,TreeModels*tm,RcEnc*rc){
+    if(depth<8){
+        uint32_t mask=tr->nodes[idx].mask;
+        for(int c=0;c<8;c++) enc_mask_bit(tm,rc,depth,c,(int)((mask>>c)&1u));
+        if(mask==0){
+            enc_leaf_count(tm,rc,depth,tr->leaf_cnt[tr->nodes[idx].leaf_id]);
+            return 0;
+        }
+    }
+    if(depth==8){
+        uint32_t lid=tr->nodes[idx].leaf_id;
+        if(lid==0xFFFFFFFFu) return -1;
+        enc_leaf_count(tm,rc,depth,tr->leaf_cnt[lid]); return 0;
+    }
+    uint32_t mask=tr->nodes[idx].mask; uint32_t base=tr->nodes[idx].first_edge; uint32_t p=0;
+    for(int c=0;c<8;c++) if(mask>>c&1u){
+        uint32_t ch=tr->edges[base+p++];
+        if(encode_tree_node(tr,ch,depth+1,tm,rc)!=0) return -1;
+    }
+    return 0;
+}
+
+/* ---------- main encode/decode ---------- */
+typedef struct { uint32_t *keys,*vals; uint32_t cap,mask,nent; } PidMap;
+static inline uint32_t hash32(uint32_t x){ x^=x>>16; x*=0x7feb352dU; x^=x>>15; x*=0x846ca68bU; x^=x>>16; return x; }
+static int pmap_init(PidMap*m,uint32_t cap_pow2){
+    m->cap=cap_pow2; m->mask=cap_pow2-1; m->nent=0;
+    m->keys=calloc(cap_pow2,sizeof(uint32_t)); m->vals=calloc(cap_pow2,sizeof(uint32_t));
+    return (m->keys&&m->vals)?0:-1;
+}
+static void pmap_free(PidMap*m){ free(m->keys); free(m->vals); }
+static int pmap_grow(PidMap*m){
+    uint32_t old=m->cap, nmask=old*2-1;
+    uint32_t *nk=calloc((size_t)old*2,sizeof(uint32_t)), *nv=calloc((size_t)old*2,sizeof(uint32_t));
+    if(!nk||!nv){ free(nk); free(nv); return -1; }
+    for(uint32_t i=0;i<old;i++) if(m->vals[i]){ uint32_t k=m->keys[i], h=hash32(k)&nmask; while(nv[h]) h=(h+1)&nmask; nk[h]=k; nv[h]=m->vals[i]; }
+    free(m->keys); free(m->vals); m->keys=nk; m->vals=nv; m->cap=old*2; m->mask=nmask; return 0;
+}
+static int pmap_inc(PidMap*m,uint32_t key,int*overflow){
+    if((m->nent+1)*10 > m->cap*7){ if(pmap_grow(m)!=0){ *overflow=1; return -1; } }
+    uint32_t h=hash32(key)&m->mask;
+    while(m->vals[h]){ if(m->keys[h]==key){ m->vals[h]++; return 0; } h=(h+1)&m->mask; }
+    m->keys[h]=key; m->vals[h]=1; m->nent++; return 0;
+}
+static uint32_t pmap_get(const PidMap*m,uint32_t key){
+    uint32_t h=hash32(key)&m->mask;
+    while(m->vals[h]){ if(m->keys[h]==key) return m->vals[h]; h=(h+1)&m->mask; }
+    return 0;
+}
+static int pmap_put(PidMap*m,uint32_t key,uint32_t val){
+    if((m->nent+1)*10 > m->cap*7){ if(pmap_grow(m)!=0) return -1; }
+    uint32_t h=hash32(key)&m->mask;
+    while(m->vals[h]){ if(m->keys[h]==key){ m->vals[h]=val; return 0; } h=(h+1)&m->mask; }
+    m->keys[h]=key; m->vals[h]=val; m->nent++; return 0;
+}
+#define MAX_CTX 65536
+#define MAX_NODES (8u*MAX_CTX+16u)
+#define MAX_LEAVES MAX_CTX
+static inline uint32_t bitlen32(uint32_t v){ uint32_t b=0; while(v){ b++; v>>=1; } return b; }
+static inline int popc8(uint32_t x){ return __builtin_popcount(x&0xffu); }
+
+#define OCT_CHUNK 16384
+#define OCT_PB 12
+#define OCT_TOT (1u << OCT_PB)
+#define OCT_RANS_L (1u << 23)
+
+typedef struct { uint8_t *buf; size_t cap, pos; uint64_t acc; int bits; } OctBW;
+static void obw_put(OctBW *w, uint32_t v, int n) {
+    w->acc = (w->acc << n) | (v & ((1u << n) - 1u));
+    w->bits += n;
+    while (w->bits >= 8) {
+        w->bits -= 8;
+        if (w->pos < w->cap) w->buf[w->pos] = (uint8_t)(w->acc >> w->bits);
+        w->pos++;
+    }
+}
+static size_t obw_flush(OctBW *w){
+    if(w->bits>0){ if(w->pos<w->cap) w->buf[w->pos]=(uint8_t)(w->acc<<(8-w->bits)); w->pos++; w->bits=0; }
+    return w->pos;
+}
+static size_t oct_put_var(uint8_t *p, uint32_t v){
+    size_t n=0; while(v>=0x80){ p[n++]=(uint8_t)(v|0x80); v>>=7; } p[n++]=(uint8_t)v; return n;
+}
+static uint32_t oct_bitlen32(uint32_t v){ uint32_t b=0; while(v){b++;v>>=1;} return b; }
+
+/* rANS byte encoder for one chunk. out layout:
+ * [u32 n][varint nsym][(u8 sym,varint freq)...][u32 rlen][rans bytes] */
+static int oct_rans_encode_chunk(const uint8_t *sym, size_t n, uint8_t *out, size_t cap, size_t *olen){
+    if(n==0||n>0xFFFFFFFFu) return -1;
+    uint32_t hist[256]={0};
+    for(size_t i=0;i<n;i++) hist[sym[i]]++;
+    uint16_t freq[256]={0}, cum[256];
+    uint8_t used[256]; int nu=0;
+    uint64_t tot=0; for(int i=0;i<256;i++){ if(hist[i]){used[nu++]=(uint8_t)i;tot+=hist[i];} }
+    if(nu==0) return -1;
+    uint32_t sum=0;
+    for(int k=0;k<nu;k++){
+        int s=used[k];
+        uint32_t f=(uint32_t)((uint64_t)hist[s]*OCT_TOT/tot);
+        if(f<1) f=1;
+        freq[s]=(uint16_t)f; sum+=f;
+    }
+    while(sum>OCT_TOT){
+        int best=-1; uint32_t bf=0;
+        for(int k=0;k<nu;k++){ int s=used[k]; if(freq[s]>1 && freq[s]>bf){bf=freq[s];best=s;} }
+        if(best<0) return -1;
+        freq[best]--; sum--;
+    }
+    while(sum<OCT_TOT){
+        int best=used[0];
+        for(int k=1;k<nu;k++) if(hist[used[k]]>hist[best]) best=used[k];
+        freq[best]++; sum++;
+    }
+    uint32_t acc=0;
+    for(int s=0;s<256;s++){ cum[s]=(uint16_t)acc; acc+=freq[s]; }
+    if(acc!=OCT_TOT) return -1;
+    uint8_t *p=out,*end=out+cap;
+    if((size_t)(end-p)<8) return -1;
+    p[0]=(uint8_t)n;p[1]=(uint8_t)(n>>8);p[2]=(uint8_t)(n>>16);p[3]=(uint8_t)(n>>24); p+=4;
+    if((size_t)(end-p) < (size_t)nu*8+16) return -1;
+    p+=oct_put_var(p,(uint32_t)nu);
+    for(int k=0;k<nu;k++){ int s=used[k]; *p++=(uint8_t)s; p+=oct_put_var(p,freq[s]); }
+    uint8_t *lenp=p; if((size_t)(end-p)<4) return -1; p+=4;
+    size_t tmpcap=n*2+64;
+    uint8_t *tmp=malloc(tmpcap); if(!tmp) return -1;
+    uint8_t *ptr=tmp+tmpcap;
+    uint32_t state=OCT_RANS_L;
+    for(size_t ii=n; ii-- >0; ){
+        int s=sym[ii]; uint32_t f=freq[s];
+        uint32_t xmax=((OCT_RANS_L >> OCT_PB) << 8) * f;
+        while(state>=xmax){
+            if(ptr<=tmp){ free(tmp); return -1; }
+            *--ptr=(uint8_t)(state&0xFFu); state>>=8;
+        }
+        state=((state/f)<<OCT_PB)+(state%f)+cum[s];
+    }
+    if(ptr-tmp<4){ free(tmp); return -1; }
+    ptr-=4; ptr[0]=(uint8_t)state; ptr[1]=(uint8_t)(state>>8); ptr[2]=(uint8_t)(state>>16); ptr[3]=(uint8_t)(state>>24);
+    size_t rlen=(size_t)((tmp+tmpcap)-ptr);
+    if(rlen>0xFFFFFFFFu || (size_t)(end-p)<rlen){ free(tmp); return -1; }
+    lenp[0]=(uint8_t)rlen;lenp[1]=(uint8_t)(rlen>>8);lenp[2]=(uint8_t)(rlen>>16);lenp[3]=(uint8_t)(rlen>>24);
+    memcpy(p,ptr,rlen); p+=rlen;
+    free(tmp);
+    *olen=(size_t)(p-out);
+    return 0;
+}
+
+static size_t oct_encode_block(const uint8_t*s,size_t N,uint8_t*out,size_t cap,uint32_t T,size_t *tree_bytes_out){
+    (void)tree_bytes_out;
+    if(N<4||cap<32) return 0;
+    size_t total=N-3;
+    PidMap cm; if(pmap_init(&cm,1024)!=0) return 0;
+    int overflow=0;
+    for(size_t i=3;i<N;i++){
+        uint32_t pid=morton24(s[i-1],s[i-2],s[i-3]);
+        if(pmap_inc(&cm,pid,&overflow)!=0||overflow||cm.nent>MAX_CTX){ pmap_free(&cm); return 0; }
+    }
+    uint32_t K=cm.nent;
+    Ent*ents=malloc((size_t)K*sizeof(Ent));
+    if(!ents){ pmap_free(&cm); return 0; }
+    uint32_t ei=0;
+    for(uint32_t i=0;i<cm.cap;i++) if(cm.vals[i]){ ents[ei].pid=cm.keys[i]; ents[ei].cnt=cm.vals[i]; ents[ei].leaf=0; ei++; }
+    qsort(ents,K,sizeof(Ent),cmp_ent);
+    pmap_free(&cm);
+    uint64_t*pref=malloc((size_t)(K+1)*sizeof(uint64_t));
+    if(!pref){ free(ents); return 0; }
+    pref[0]=0; for(uint32_t i=0;i<K;i++) pref[i+1]=pref[i]+ents[i].cnt;
+    BuildCtx bc; memset(&bc,0,sizeof bc); bc.T=T;
+    if(tree_init(&bc.tr)!=0){ free(pref); free(ents); return 0; }
+    uint32_t root=build_node(&bc,ents,pref,0,K,0,NULL);
+    free(pref);
+    if(root==0xFFFFFFFFu){ tree_free(&bc.tr); free(ents); return 0; }
+    int unique_leaf = (bc.shared==0);
+    Tree *tr=&bc.tr;
+    PidMap lm; uint32_t lcap=1024; while(lcap<(uint32_t)K*2) lcap<<=1;
+    if(pmap_init(&lm,lcap)!=0){ tree_free(tr); free(ents); return 0; }
+    for(uint32_t i=0;i<K;i++){
+        if(pmap_put(&lm,ents[i].pid,ents[i].leaf+1)!=0){ pmap_free(&lm); tree_free(tr); free(ents); return 0; }
+    }
+    uint32_t nl=tr->nl;
+    uint32_t*offs=malloc((size_t)nl*sizeof(uint32_t));
+    uint32_t*ptr=malloc((size_t)nl*sizeof(uint32_t));
+    uint32_t*lcnt=malloc((size_t)nl*sizeof(uint32_t));
+    if(!offs||!ptr||!lcnt){ free(offs);free(ptr);free(lcnt);pmap_free(&lm);tree_free(tr);free(ents);return 0; }
+    uint64_t accum=0;
+    for(uint32_t l=0;l<nl;l++){ offs[l]=(uint32_t)accum; ptr[l]=(uint32_t)accum; lcnt[l]=tr->leaf_cnt[l]; accum+=tr->leaf_cnt[l]; }
+    if(accum!=total){ free(offs);free(ptr);free(lcnt);pmap_free(&lm);tree_free(tr);free(ents);return 0; }
+    uint8_t*reord=malloc(total);
+    if(!reord){ free(offs);free(ptr);free(lcnt);pmap_free(&lm);tree_free(tr);free(ents);return 0; }
+    int ok=1;
+    for(size_t i=3;i<N;i++){
+        uint32_t pid=morton24(s[i-1],s[i-2],s[i-3]);
+        uint32_t lv=pmap_get(&lm,pid);
+        if(!lv||lv-1>=nl){ ok=0; break; }
+        uint32_t l=lv-1; reord[ptr[l]++]=s[i];
+    }
+    pmap_free(&lm); free(ptr); free(ents);
+    if(!ok){ free(reord);free(offs);free(lcnt);tree_free(tr);return 0; }
+
+    uint8_t *meta_buf=NULL,*nzbuf=NULL,*rbuf=NULL,*rawbuf=NULL,*nzreg=NULL,*rbreg=NULL;
+    size_t meta_cap=total+65536, raw_cap=total+64;
+    size_t reg_cap=total*2+ (total/OCT_CHUNK+2)*2048 + 1024;
+    size_t plen=0;
+    meta_buf=malloc(meta_cap); nzbuf=malloc(total+1); rbuf=malloc(total+2); rawbuf=malloc(raw_cap);
+    nzreg=malloc(reg_cap); rbreg=malloc(reg_cap);
+    if(!meta_buf||!nzbuf||!rbuf||!rawbuf||!nzreg||!rbreg) goto done;
+    RcEnc mrc; rce_init(&mrc,meta_buf,meta_cap);
+    TreeModels tm; tm_init(&tm);
+    if(encode_tree_node(tr,root,0,&tm,&mrc)!=0) goto done;
+    size_t meta_len=rce_flush(&mrc);
+    if(!meta_len||mrc.pos>meta_cap) goto done;
+    uint8_t st[256],pos[256];
+    for(int i=0;i<256;i++){ st[i]=(uint8_t)i; pos[i]=(uint8_t)i; }
+    OctBW bw={rawbuf,raw_cap,0,0,0};
+    uint32_t zrun=0; size_t rnz=0,rrun=0;
+    uint8_t prev_rank=0;
+    for(size_t i=0;i<total;i++){
+        uint8_t ch=reord[i]; int r=pos[ch];
+        uint8_t d=(uint8_t)((unsigned)r-(unsigned)prev_rank);
+        prev_rank=(uint8_t)r;
+        if(d==0){ zrun++; }
+        else {
+            uint32_t b=zrun?oct_bitlen32(zrun):0;
+            if(b>21) goto done;
+            rbuf[rrun++]=(uint8_t)b;
+            if(b){ for(int k=(int)b-2;k>=0;k--) obw_put(&bw,(zrun>>k)&1u,1); }
+            zrun=0;
+            nzbuf[rnz++]=(uint8_t)(d-1u);
+        }
+        if(r!=0){
+            for(int j=r;j>0;j--){ st[j]=st[j-1]; pos[st[j]]=(uint8_t)j; }
+            st[0]=ch; pos[ch]=0;
+        }
+    }
+    if(zrun>0){
+        uint32_t b=oct_bitlen32(zrun); if(b>21) goto done;
+        rbuf[rrun++]=(uint8_t)b;
+        for(int k=(int)b-2;k>=0;k--) obw_put(&bw,(zrun>>k)&1u,1);
+    }
+    size_t raw_len=obw_flush(&bw);
+    if(bw.pos>raw_cap) goto done;
+    size_t nz_len=0, rb_len=0;
+    for(size_t off=0; off<rnz; off+=OCT_CHUNK){
+        size_t n=rnz-off<OCT_CHUNK?rnz-off:OCT_CHUNK, cl=0;
+        if(oct_rans_encode_chunk(nzbuf+off,n,nzreg+nz_len,reg_cap-nz_len,&cl)!=0) goto done;
+        nz_len+=cl;
+    }
+    for(size_t off=0; off<rrun; off+=OCT_CHUNK){
+        size_t n=rrun-off<OCT_CHUNK?rrun-off:OCT_CHUNK, cl=0;
+        if(oct_rans_encode_chunk(rbuf+off,n,rbreg+rb_len,reg_cap-rb_len,&cl)!=0) goto done;
+        rb_len+=cl;
+    }
+    {
+        size_t need=3+24+meta_len+nz_len+rb_len+raw_len;
+        if(need>cap) goto done;
+        uint8_t *p=out;
+        p[0]=s[0]; p[1]=s[1]; p[2]=s[2]; p+=3;
+        uint32_t raw_field=(uint32_t)raw_len | (unique_leaf?0x80000000u:0u);
+        uint32_t vals[6]={(uint32_t)meta_len,(uint32_t)rnz,(uint32_t)rrun,raw_field,(uint32_t)nz_len,(uint32_t)rb_len};
+        for(int k=0;k<6;k++){ p[0]=(uint8_t)vals[k]; p[1]=(uint8_t)(vals[k]>>8); p[2]=(uint8_t)(vals[k]>>16); p[3]=(uint8_t)(vals[k]>>24); p+=4; }
+        memcpy(p,meta_buf,meta_len); p+=meta_len;
+        if(nz_len){ memcpy(p,nzreg,nz_len); p+=nz_len; }
+        if(rb_len){ memcpy(p,rbreg,rb_len); p+=rb_len; }
+        if(raw_len){ memcpy(p,rawbuf,raw_len); p+=raw_len; }
+        plen=(size_t)(p-out);
+    }
+done:
+    free(meta_buf);free(nzbuf);free(rbuf);free(rawbuf);free(nzreg);free(rbreg);
+    free(reord);free(offs);free(lcnt);tree_free(tr);
+    return plen;
+}
+
+static int dec_tree_node(RcDec*rc,TreeModels*tm,Tree*tr,int depth,uint32_t*out_idx,uint64_t*leaf_sum,uint64_t max_total){
+    uint32_t idx;
+    if(depth==8){
+        if(tr->nn>=MAX_NODES) return -1;
+        if(tree_newnode(tr,&idx)!=0) return -1;
+        tr->nodes[idx].mask=0;
+        int err=0; uint32_t cnt=dec_leaf_count(tm,rc,depth,&err);
+        if(err||cnt==0||tr->nl>=MAX_LEAVES) return -1;
+        *leaf_sum+=cnt; if(*leaf_sum>max_total) return -1;
+        uint32_t lid; if(tree_newleaf(tr,cnt,&lid)!=0) return -1;
+        tr->nodes[idx].leaf_id=lid; *out_idx=idx; return 0;
+    }
+    uint32_t mask=0;
+    for(int c=0;c<8;c++) if(dec_mask_bit(tm,rc,depth,c)) mask|=1u<<c;
+    if(tr->nn>=MAX_NODES) return -1;
+    if(tree_newnode(tr,&idx)!=0) return -1;
+    tr->nodes[idx].mask=(uint8_t)mask;
+    if(mask==0){
+        int err=0; uint32_t cnt=dec_leaf_count(tm,rc,depth,&err);
+        if(err||cnt==0||tr->nl>=MAX_LEAVES) return -1;
+        *leaf_sum+=cnt; if(*leaf_sum>max_total) return -1;
+        uint32_t lid; if(tree_newleaf(tr,cnt,&lid)!=0) return -1;
+        tr->nodes[idx].leaf_id=lid; *out_idx=idx; return 0;
+    }
+    int nc=popc8(mask); uint32_t base;
+    if(tree_reserve_edges(tr,(uint32_t)nc,&base)!=0) return -1;
+    tr->nodes[idx].first_edge=base;
+    int p=0;
+    for(int c=0;c<8;c++) if(mask>>c&1u){
+        uint32_t ch;
+        int e=dec_tree_node(rc,tm,tr,depth+1,&ch,leaf_sum,max_total);
+        if(e) return e;
+        tr->edges[base+(uint32_t)p++]=(uint32_t)ch;
+    }
+    *out_idx=idx; return 0;
+}
+
+typedef struct { const uint8_t *buf; size_t pos, len; uint64_t acc; int bits; } OctBR;
+static int obr_get(OctBR *r, int n, uint32_t *out) {
+    uint32_t v = 0;
+    while (n > 0) {
+        if (r->bits == 0) {
+            if (r->pos >= r->len) return -1;
+            r->acc = r->buf[r->pos++]; r->bits = 8;
+        }
+        int take = n < r->bits ? n : r->bits;
+        v = (v << take) | (uint32_t)((r->acc >> (r->bits - take)) & ((1u << take) - 1u));
+        r->bits -= take; n -= take;
+    }
+    *out = v; return 0;
+}
+static inline uint32_t oct_ld32(const uint8_t *p){ return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
+static int oct_get_var(const uint8_t **pp, const uint8_t *end, uint32_t *out){
+    uint32_t v=0; int sh=0; const uint8_t *p=*pp;
+    while(p<end && sh<35){ uint8_t b=*p++; v|=(uint32_t)(b&0x7f)<<sh; if(!(b&0x80)){ *pp=p; *out=v; return 0; } sh+=7; }
+    return -1;
+}
+static int oct_rans_decode_chunk(const uint8_t **pp, const uint8_t *end, uint8_t *out, size_t maxn, size_t *nout){
+    const uint8_t *p=*pp;
+    if((size_t)(end-p)<4) return -1;
+    uint32_t n=oct_ld32(p); p+=4;
+    if(n==0||n>maxn) return -1;
+    uint32_t nu; if(oct_get_var(&p,end,&nu)!=0||nu==0||nu>256) return -1;
+    uint16_t freq[256]={0}, cum[256];
+    uint32_t sum=0; uint8_t seen[256]={0};
+    for(uint32_t k=0;k<nu;k++){
+        if(p>=end) return -1;
+        uint8_t s=*p++;
+        uint32_t f; if(oct_get_var(&p,end,&f)!=0||f==0||f>OCT_TOT) return -1;
+        if(seen[s]) return -1; seen[s]=1;
+        freq[s]=(uint16_t)f; sum+=f;
+    }
+    if(sum!=OCT_TOT) return -1;
+    if((size_t)(end-p)<4) return -1;
+    uint32_t rlen=oct_ld32(p); p+=4;
+    if(rlen<4 || (size_t)(end-p)<rlen) return -1;
+    const uint8_t *rend=p+rlen;
+    uint32_t code=oct_ld32(p); p+=4;
+    uint32_t acc=0; for(int s=0;s<256;s++){ cum[s]=(uint16_t)acc; acc+=freq[s]; }
+    uint16_t slot_tab[OCT_TOT];
+    for(int s=0;s<256;s++){
+        uint16_t f=freq[s];
+        for(uint32_t k=0;k<f;k++) slot_tab[cum[s]+k]=(uint16_t)s;
+    }
+    for(uint32_t i=0;i<n;i++){
+        uint32_t slot=code & (OCT_TOT-1u);
+        uint16_t s=slot_tab[slot];
+        uint32_t f=freq[s];
+        code=f*(code>>OCT_PB)+slot-cum[s];
+        while(code<OCT_RANS_L){
+            if(p>=rend) return -1;
+            code=(code<<8)|*p++;
+        }
+        out[i]=(uint8_t)s;
+    }
+    if(p!=rend) return -1;
+    *pp=rend; *nout=n; return 0;
+}
+
+typedef struct { uint32_t key, ptr, end, next_slot; uint8_t nextb; } OctUEnt;
+static inline uint32_t oct_resolve(OctUEnt *tab,uint32_t tmask,int tbits,Tree *tr,uint32_t root,uint32_t nl,
+                                   const uint32_t *loff,const uint8_t *reord,uint32_t key,int *ok){
+    uint32_t h=(key*2654435761u)>>(32-tbits);
+    while(tab[h].key!=0xFFFFFFFFu && tab[h].key!=key) h=(h+1)&tmask;
+    OctUEnt *E=&tab[h];
+    if(E->key!=key){
+        uint8_t x=(uint8_t)(key>>16), y=(uint8_t)(key>>8), z=(uint8_t)key;
+        uint32_t node=root; int depth=0;
+        while(depth<8 && tr->nodes[node].mask){
+            unsigned bit=7u-(unsigned)depth;
+            unsigned oct=((x>>bit)&1u)|(((y>>bit)&1u)<<1)|(((z>>bit)&1u)<<2);
+            uint32_t mask=tr->nodes[node].mask;
+            if(!((mask>>oct)&1u)){ *ok=0; return 0xFFFFFFFFu; }
+            unsigned p=(unsigned)popc8(mask & ((1u<<oct)-1u));
+            uint32_t ep=tr->nodes[node].first_edge+p;
+            if(ep>=tr->ne){ *ok=0; return 0xFFFFFFFFu; }
+            node=tr->edges[ep]; depth++;
+            if(node>=tr->nn){ *ok=0; return 0xFFFFFFFFu; }
+        }
+        uint32_t lid=tr->nodes[node].leaf_id;
+        if(lid>=nl){ *ok=0; return 0xFFFFFFFFu; }
+        E->key=key; E->ptr=loff[lid]; E->end=E->ptr+tr->leaf_cnt[lid];
+        if(E->ptr>=E->end){ *ok=0; return 0xFFFFFFFFu; }
+        E->nextb=reord[E->ptr];
+        E->next_slot=0xFFFFFFFFu;
+    }
+    return h;
+}
+static int oct_decode_block(const uint8_t*in,size_t plen,uint8_t*out,size_t N,size_t*tree_est_out){
+    if(N<4||plen<27) return -1;
+    out[0]=in[0]; out[1]=in[1]; out[2]=in[2];
+    size_t total=N-3;
+    uint32_t meta_len=oct_ld32(in+3), rnz=oct_ld32(in+7), rrun=oct_ld32(in+11);
+    uint32_t raw_field=oct_ld32(in+15), nz_len=oct_ld32(in+19), rb_len=oct_ld32(in+23);
+    uint32_t raw_len=raw_field&0x7FFFFFFFu;
+    int unique_leaf=(int)(raw_field>>31);
+    size_t off=27;
+    if(meta_len>(size_t)plen-off) return -1;
+    const uint8_t *meta=in+off; off+=meta_len;
+    if(nz_len>(size_t)plen-off) return -1;
+    const uint8_t *nzreg=in+off; off+=nz_len;
+    if(rb_len>(size_t)plen-off) return -1;
+    const uint8_t *rbreg=in+off; off+=rb_len;
+    if(raw_len>(size_t)plen-off) return -1;
+    const uint8_t *raw=in+off; off+=raw_len;
+    if((size_t)rnz>total || (size_t)rrun>total+1 || rrun<1 || rrun>(size_t)rnz+1 || raw_len>total+128) return -1;
+    if(rnz==0 && rrun!=1) return -1;
+
+    RcDec rc; rcd_init(&rc,meta,meta_len);
+    Tree tr; if(tree_init(&tr)!=0){tree_free(&tr);return -1;}
+    TreeModels tm; tm_init(&tm);
+    uint64_t leaf_sum=0; uint32_t root;
+    if(dec_tree_node(&rc,&tm,&tr,0,&root,&leaf_sum,total)!=0||leaf_sum!=total){
+        tree_free(&tr); return -1;
+    }
+    uint32_t nl=tr.nl;
+    typedef struct { uint32_t ptr, end; uint8_t nextb; } OctLeaf;
+    OctLeaf *leafs=unique_leaf?NULL:malloc((size_t)nl*sizeof(OctLeaf));
+    uint8_t*reord=malloc(total+1);
+    uint8_t*nzbuf=rnz?malloc(rnz):NULL;
+    uint8_t*rbuf=rrun?malloc(rrun):NULL;
+    if((!unique_leaf&&!leafs)||!reord||(rnz&&!nzbuf)||!rbuf){
+        free(leafs);free(reord);free(nzbuf);free(rbuf);tree_free(&tr);
+        return -2;
+    }
+    int ok=1;
+    if(rnz){
+        const uint8_t *p=nzreg, *e=nzreg+nz_len;
+        size_t got=0;
+        while(got<rnz){
+            size_t n=0;
+            if(oct_rans_decode_chunk(&p,e,nzbuf+got,rnz-got,&n)!=0){ ok=0; break; }
+            got+=n;
+        }
+        if(ok && p!=e) ok=0;
+    } else if(nz_len!=0) ok=0;
+    if(ok){
+        const uint8_t *p=rbreg, *e=rbreg+rb_len;
+        size_t got=0;
+        while(got<rrun){
+            size_t n=0;
+            if(oct_rans_decode_chunk(&p,e,rbuf+got,rrun-got,&n)!=0){ ok=0; break; }
+            got+=n;
+        }
+        if(ok && p!=e) ok=0;
+    }
+    if(ok){
+        OctBR br={raw,0,raw_len,0,0};
+        uint8_t st[256]; for(int i=0;i<256;i++) st[i]=(uint8_t)i;
+        size_t produced=0,nidx=0,ridx=0;
+        uint32_t cur_rank=0;
+        while(produced<total){
+            if(ridx>=rrun){ ok=0; break; }
+            uint32_t b=rbuf[ridx++];
+            uint32_t run=0;
+            if(b>21){ ok=0; break; }
+            if(b>0){
+                uint32_t low=0;
+                if(obr_get(&br,(int)b-1,&low)!=0){ ok=0; break; }
+                run=(1u<<(b-1))|low;
+            }
+            if(run>total-produced){ ok=0; break; }
+            if(run){
+                if(cur_rank==0){ memset(reord+produced,st[0],run); produced+=run; }
+                else {
+                    for(uint32_t k=0;k<run;k++){
+                        uint8_t ch=st[cur_rank];
+                        for(uint32_t j=cur_rank;j>0;j--) st[j]=st[j-1];
+                        st[0]=ch; reord[produced++]=ch;
+                    }
+                }
+            }
+            if(produced==total) break;
+            if(nidx>=rnz){ ok=0; break; }
+            uint32_t d=(uint32_t)nzbuf[nidx++]+1u;
+            cur_rank=(cur_rank+d)&255u;
+            uint8_t ch=st[cur_rank];
+            for(uint32_t j=cur_rank;j>0;j--) st[j]=st[j-1];
+            st[0]=ch;
+            reord[produced++]=ch;
+        }
+        if(ok && (nidx!=rnz || ridx!=rrun)) ok=0;
+    }
+    if(ok && unique_leaf){
+        uint32_t tsz=16; while(tsz < nl*8) tsz<<=1;
+        uint32_t tmask=tsz-1, tbits=0; while((1u<<tbits)<tsz) tbits++;
+        OctUEnt *tab=malloc((size_t)tsz*sizeof(OctUEnt));
+        uint32_t *loff=malloc((size_t)nl*4);
+        if(!tab||!loff) ok=0;
+        else{
+            memset(tab,0xFF,(size_t)tsz*sizeof(OctUEnt));
+            uint64_t acc=0; for(uint32_t l=0;l<nl;l++){ loff[l]=(uint32_t)acc; acc+=tr.leaf_cnt[l]; }
+            uint32_t key=((uint32_t)out[2]<<16)|((uint32_t)out[1]<<8)|out[0];
+            uint32_t cur=oct_resolve(tab,tmask,tbits,&tr,root,nl,loff,reord,key,&ok);
+            for(size_t i=3;i<N && ok;i++){
+                if(cur==0xFFFFFFFFu){ ok=0; break; }
+                OctUEnt *E=&tab[cur];
+                if(E->ptr>=E->end){ ok=0; break; }
+                uint8_t nv=E->nextb;
+                /* After the final byte there is no next context in the tree;
+                 * resolving it eagerly rejected valid streams whose closing
+                 * 3-byte window never occurs as a context. */
+                if(i+1==N){ out[i]=nv; break; }
+                uint32_t nxt=E->next_slot;
+                if(nxt==0xFFFFFFFFu){
+                    uint32_t nk=((E->key>>8)&0xFFFFu)|((uint32_t)nv<<16);
+                    nxt=oct_resolve(tab,tmask,tbits,&tr,root,nl,loff,reord,nk,&ok);
+                    if(!ok) break;
+                    E->next_slot=nxt;
+                }
+                E->ptr++;
+                if(E->ptr<E->end){
+                    E->nextb=reord[E->ptr];
+                    uint32_t nk2=((E->key>>8)&0xFFFFu)|((uint32_t)E->nextb<<16);
+                    /* This precomputes the transition for the NEXT visit to
+                     * this bucket, which may be the stream's final byte and
+                     * therefore have no following context in the tree.
+                     * A missing key here is not an error yet: leave the
+                     * sentinel so a real visit resolves (and validates) it,
+                     * while the final-byte path above never resolves it. */
+                    int sok=1;
+                    uint32_t ns=oct_resolve(tab,tmask,tbits,&tr,root,nl,loff,reord,nk2,&sok);
+                    E->next_slot=sok?ns:0xFFFFFFFFu;
+                } else E->next_slot=0xFFFFFFFFu;
+                out[i]=nv;
+                cur=nxt;
+            }
+        }
+        free(tab); free(loff);
+    } else if(ok){
+        uint64_t accum=0;
+        for(uint32_t l=0;l<nl;l++){
+            leafs[l].ptr=(uint32_t)accum;
+            accum+=tr.leaf_cnt[l];
+            leafs[l].end=(uint32_t)accum;
+            if(leafs[l].ptr>=leafs[l].end){ ok=0; break; }
+            leafs[l].nextb=reord[leafs[l].ptr];
+        }
+        if(ok){
+            enum { OC_CSZ = 2048 };
+            uint64_t *cent = malloc(OC_CSZ * sizeof(uint64_t));
+            if (!cent) ok = 0;
+            else {
+                for (int i = 0; i < OC_CSZ; i++) cent[i] = 0xFFFFFFFFFFFFFFFFull;
+                uint32_t key=((uint32_t)out[2]<<16)|((uint32_t)out[1]<<8)|out[0];
+                for(size_t i=3;i<N && ok;i++){
+                    uint32_t ch=(key*2654435761u)>>(32-11);
+                    uint64_t e=cent[ch];
+                    uint32_t lid;
+                    if((uint32_t)(e>>16)==key && (uint32_t)(e&0xFFFFu)<nl) lid=(uint32_t)(e&0xFFFFu);
+                    else {
+                        uint8_t x=(uint8_t)(key>>16), y=(uint8_t)(key>>8), z=(uint8_t)key;
+                        uint32_t node=root; int depth=0;
+                        while(depth<8 && tr.nodes[node].mask){
+                            unsigned bit=7u-(unsigned)depth;
+                            unsigned oct=((x>>bit)&1u)|(((y>>bit)&1u)<<1)|(((z>>bit)&1u)<<2);
+                            uint32_t mask=tr.nodes[node].mask;
+                            if(!((mask>>oct)&1u)){ ok=0; break; }
+                            unsigned p=(unsigned)popc8(mask & ((1u<<oct)-1u));
+                            uint32_t ep=tr.nodes[node].first_edge+p;
+                            if(ep>=tr.ne){ ok=0; break; }
+                            node=tr.edges[ep]; depth++;
+                            if(node>=tr.nn){ ok=0; break; }
+                        }
+                        if(!ok) break;
+                        lid=tr.nodes[node].leaf_id;
+                        if(lid>=nl){ ok=0; break; }
+                        cent[ch]=((uint64_t)key<<16)|(uint64_t)(lid&0xFFFFu);
+                    }
+                    OctLeaf *L=&leafs[lid];
+                    if(L->ptr>=L->end){ ok=0; break; }
+                    uint8_t nv=L->nextb;
+                    L->ptr++;
+                    if(L->ptr<L->end) L->nextb=reord[L->ptr];
+                    out[i]=nv;
+                    key=((key>>8)&0xFFFFu)|((uint32_t)nv<<16);
+                }
+            }
+            free(cent);
+        }
+    }
+    if(tree_est_out) *tree_est_out=meta_len;
+    free(leafs);free(reord);free(nzbuf);free(rbuf);tree_free(&tr);
+    return ok?0:-1;
+}
+
 static int cpenc_compress_core(const void *sv, size_t sl, void *dv, size_t *dl,
                                int mo, int no_bwt, int no_lz, int no_lag) {
     int v7 = getenv("CPENC_V7") != NULL;
@@ -3151,6 +3929,11 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
             else if (bwt_conf) allow_ref = 0;
         }
     }
+    /* The octree model only pays on context-heavy, low-approximation data
+     * (word-salad text).  Running it on REF/structured/float blocks costs a
+     * full tree build + MTF/rANS pass and never wins there. */
+    int oct_gate = allow_bwt;
+    if (vf_valid && (vf.ap1 > 0.200 || vf.ap2 > 0.070)) oct_gate = 0;
 
     /* v4: hex-ascii layer — text-form numbers (log hex dumps) waste the
      * delta machinery on half-byte interleave ('F' 'F' = 0xFF, two chars
@@ -4273,6 +5056,7 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
      * source code and access logs all beat it).
      * Format: [payload], payload = compressed token stream. */
     int lz_won = 0;
+    size_t main_len = 0;
     if (!no_lz && !hex_mode && allow_ref && !pre_seg_ref_tried) {
         /* Do NOT return on a win: the BWT candidate below still gets to
          * compete against this result.  On source code the reference layer lands between
@@ -4280,6 +5064,25 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
          * (4.65x -> 3.30x). */
         size_t r = ref_try(s_bwt, sl, d, *dl, (size_t)(out - d), mo);
         if (r) { out = d + r; lz_won = 1; }
+    }
+
+    /* v10: 3D Morton octree candidate.  O(N) two-pass scatter over the
+     * preceding-three-byte point; compete on size with the main path/REF
+     * result first, then let BWT compete below when it is allowed. */
+    size_t main_len_best = (size_t)(out - d);
+    int oct_written = 0;
+    if (!no_bwt && !hex_mode && sl >= 8192 && sl <= (1u << 20) &&
+        oct_gate && !getenv("CPENC_NO_OCT")) {
+        size_t oc_cap = sl * 2 + 65536;
+        uint8_t *ob = malloc(oc_cap);
+        size_t octlen = ob ? oct_encode_block(s_bwt, sl, ob, oc_cap, 128, NULL) : 0;
+        if (octlen && CPENC_HEADER_SIZE + octlen < main_len_best) {
+            hdr_put((uint8_t *)d, CPENC_STRIDE_OCT, (uint32_t)sl, (uint32_t)octlen);
+            memcpy(d + CPENC_HEADER_SIZE, ob, octlen);
+            main_len_best = CPENC_HEADER_SIZE + octlen;
+            oct_written = 1;
+        }
+        free(ob);
     }
 
     /* v6: BWT candidate — reorder so context-similar bytes are adjacent,
@@ -4316,7 +5119,7 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
     }
     if (!no_bwt && !hex_mode && allow_bwt && sl >= 8192 && sl <= (1u<<20)) {
         double e = ent(s_bwt, 2048);
-        size_t main_len = (size_t)(out - d);
+        main_len = main_len_best;
         /* Two cheap gates before paying for the sort (~4ms per 64KB):
          *  - main_len*8 > sl: BWT tops out around 4-5x, so when the main
          *    path already beats 8x the sort cannot pay for itself (keeps
@@ -4447,6 +5250,13 @@ static int cpenc_compress_body(const void *sv, size_t sl, void *dv, size_t *dl,
                 free(bw);
             }
         }
+    }
+
+    if (oct_written) {
+        /* BWT ran (if allowed) and did not beat the octree result in d. */
+        *dl = main_len_best;
+        free(trial); free(trans); free(lagbuf); free(hexbuf);
+        return 0;
     }
 
     /* The reference candidate wrote its own header into d; BWT (which returns
@@ -4979,6 +5789,16 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
         free(tmp);
         return 0;
     }
+    if(h->stride==CPENC_STRIDE_OCT){
+        size_t pl = cpenc_payload_len(h);
+        if(pl > (size_t)(sl - CPENC_HEADER_SIZE)) return -1;
+        if(h->original_size < 4) return -1;
+        if(*dl < h->original_size) return -1;
+        int rc = oct_decode_block(s + CPENC_HEADER_SIZE, pl, d, h->original_size, NULL);
+        if (rc == 0) *dl = h->original_size;
+        return rc;
+    }
+
     if(h->stride==CPENC_STRIDE_BWT){
         if(sl < CPENC_HEADER_SIZE+4) return -1;
         const uint8_t *rp = s + CPENC_HEADER_SIZE;

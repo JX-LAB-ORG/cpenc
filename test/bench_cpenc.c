@@ -34,8 +34,10 @@ static const char *stride_name(uint8_t s) {
     case CPENC_STRIDE_HEX:  return "HEX";
     case CPENC_STRIDE_SEG:  return "SEG";
     case CPENC_STRIDE_BWT:  return "BWT";
+    case CPENC_STRIDE_BWT2: return "BWT2";
     case CPENC_STRIDE_REF:  return "REF";
     case CPENC_STRIDE_REF2: return "REF2";
+    case CPENC_STRIDE_OCT:  return "OCT";
     default:                return "STRIDE";
     }
 }
@@ -48,6 +50,8 @@ static int stride_slot(uint8_t s) {
     case CPENC_STRIDE_BWT:  return 3;
     case CPENC_STRIDE_REF:  return 4;
     case CPENC_STRIDE_REF2: return 5;
+    case CPENC_STRIDE_OCT:  return 6;
+    case CPENC_STRIDE_BWT2: return 7;
     default:                return 0;
     }
 }
@@ -89,7 +93,7 @@ int main(int argc, char **argv) {
     if (!scratch) { fprintf(stderr, "alloc scratch\n"); return 1; }
     for (size_t i = 0; i < nblk; i++) cbuf[i] = NULL;   /* sized after compressing */
 
-    uint64_t hist[6] = {0};
+    uint64_t hist[8] = {0};
     size_t total_orig = 0, total_comp = 0;
     double tc_best = 1e18, td_best = 1e18;
 
@@ -145,7 +149,7 @@ int main(int argc, char **argv) {
     }
 
     uint64_t nb = 0;
-    for (int i = 0; i < 6; i++) nb += hist[i];
+    for (int i = 0; i < 8; i++) nb += hist[i];
 
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
@@ -156,11 +160,12 @@ int main(int argc, char **argv) {
            (double)total_orig / (double)(total_comp ? total_comp : 1),
            (double)total_orig / MB / tc_best, (double)total_orig / MB / td_best);
     int first = 1;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 8; i++) {
         if (!hist[i]) continue;
         const char *nm = stride_name(i == 0 ? CPENC_STRIDE_RAW : i == 1 ? CPENC_STRIDE_HEX
                                  : i == 2 ? CPENC_STRIDE_SEG : i == 3 ? CPENC_STRIDE_BWT
-                                 : i == 4 ? CPENC_STRIDE_REF : CPENC_STRIDE_REF2);
+                                 : i == 4 ? CPENC_STRIDE_REF : i == 5 ? CPENC_STRIDE_REF2
+                                 : i == 6 ? CPENC_STRIDE_OCT : CPENC_STRIDE_BWT2);
         printf("%s%s %.0f%%", first ? "" : " ", nm, 100.0 * (double)hist[i] / (double)nb);
         first = 0;
     }

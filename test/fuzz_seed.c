@@ -139,6 +139,24 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < N; i++) b[i] = (uint8_t)w[i % strlen(w)];
     for (int o = 0; o <= 4; o += 2) { emit(b, N, o, 65536, dir); emit(b, N, o, 8192, dir); }
 
+    /* low-context word-salad text (OCT / 3D Morton octree territory) */
+    {
+        static const char *words[10] = {"the","compress","container","disk",
+            "partition","delta","transpose","huffman","stride","memory"};
+        uint64_t st = 0xDEADBEEFCAFEF00Dull;
+        size_t o = 0;
+        while (o < N) {
+            const char *wd = words[(st >> 40) % 10];
+            st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+            size_t l = strlen(wd);
+            if (o + l + 1 > N) break;
+            memcpy(b + o, wd, l); o += l; b[o++] = ' ';
+        }
+        memset(b + o, ' ', N - o);
+        emit(b, N, 2, 65536, dir);
+        emit(b, N, 2, 8192, dir);
+    }
+
     /* structured numeric records (SEG / REF2 territory) */
     for (size_t i = 0, r = 0; i + 16 <= N; i += 16, r++) {
         int64_t t = 1792300000000LL + (int64_t)r * 1000;

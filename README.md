@@ -127,6 +127,8 @@ int  cpenc_decompress_range(src, cap, dst, dcap, orig_len, off, len);  /* decode
 | 0xFD | SEG | internal segmentation, each segment picks its own model |
 | 0xFC | BWT | reorder, then delta/run coding |
 | 0xFB / 0xFA | REF / REF2 | repeated strings as references (REF2 is a columnar token stream) |
+| 0xF9 | BWT2 | BWT + MTF + RLE2 with stored LF anchors |
+| 0xF7 | OCT | 3D Morton octree context-bucket model, MTF+RLE0 range coded (v10) |
 
 Within a group the encoder has several tags (constant, LUT, Huffman, run
 length, constant plus exceptions, bit planes); the details are in the comments

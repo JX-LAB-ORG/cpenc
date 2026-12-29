@@ -117,8 +117,26 @@ static void gen_source_text(uint8_t *buf, size_t n) {
     }
 }
 
+/* Ten-word xorshift text: few 3D context points, the shape that picks
+ * the OCT (3D Morton octree) model instead of BWT. */
+static void gen_lowctx_text(uint8_t *buf, size_t n) {
+    static const char *words[10] = {"the","compress","container","disk",
+        "partition","delta","transpose","huffman","stride","memory"};
+    uint64_t st = 0xDEADBEEFCAFEF00Dull;
+    size_t o = 0;
+    while (o < n) {
+        const char *w = words[(st >> 40) % 10];
+        st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+        size_t len = strlen(w);
+        if (o + len + 1 > n) break;
+        memcpy(buf + o, w, len); o += len; buf[o++] = ' ';
+    }
+    memset(buf + o, ' ', n - o);
+}
+
 /* ── honest blocks, dishonest capacity ────────────────────────────────── */
 static int covered_bwt;
+static int covered_oct;
 
 static void try_dataset(const char *name, const uint8_t *data, size_t n) {
     size_t cl;
@@ -127,6 +145,7 @@ static void try_dataset(const char *name, const uint8_t *data, size_t n) {
     unsigned stride = cb[3];
     printf("  [%s] n=%zu stride=0x%02X cl=%zu\n", name, n, stride, cl);
     if (stride == CPENC_STRIDE_BWT || stride == CPENC_STRIDE_BWT2) covered_bwt = 1;
+    if (stride == CPENC_STRIDE_OCT) covered_oct = 1;
 
     size_t caps[] = { 0, 1, 16, n / 2, n > 1 ? n - 1 : 0 };
     for (size_t i = 0; i < sizeof caps / sizeof caps[0]; i++) {
@@ -289,6 +308,54 @@ static void dishonest_bwt2(void) {
     free(base);
 }
 
+/* OCT blocks whose header/seeds/tree/range stream is corrupted or
+ * truncated must be refused without writing past the caller's capacity. */
+static void dishonest_ctx(void) {
+    enum { N = 65536 };
+    uint8_t *src = malloc(N);
+    if (!src) { failed++; checks++; return; }
+    gen_lowctx_text(src, N);
+    size_t cl;
+    uint8_t *base = enc(src, N, 2, &cl);
+    if (!base || base[3] != CPENC_STRIDE_OCT) {
+        failed++; checks++;
+        fprintf(stderr, "  FAIL: dishonest OCT: encoder did not pick OCT\n");
+        free(base); free(src);
+        return;
+    }
+    uint8_t *cb = malloc(cl);
+    if (!cb) { free(base); free(src); failed++; checks++; return; }
+    struct { const char *name; size_t off; uint8_t val; } muts[] = {
+        { "seed0 bit", CPENC_HEADER_SIZE + 0, 0x01 },
+        { "seed1 bit", CPENC_HEADER_SIZE + 1, 0x02 },
+        { "seed2 bit", CPENC_HEADER_SIZE + 2, 0x04 },
+        { "meta_len low", CPENC_HEADER_SIZE + 3, 0x10 },
+        { "meta_len high", CPENC_HEADER_SIZE + 6, 0x80 },
+        { "rnz field", CPENC_HEADER_SIZE + 7, 0x40 },
+        { "rrun field", CPENC_HEADER_SIZE + 11, 0x20 },
+        { "raw_len field", CPENC_HEADER_SIZE + 15, 0x08 },
+        { "nz_len field", CPENC_HEADER_SIZE + 19, 0x04 },
+    };
+    for (size_t i = 0; i < sizeof muts / sizeof muts[0]; i++) {
+        memcpy(cb, base, cl);
+        if (muts[i].off < cl - 4) cb[muts[i].off] ^= muts[i].val;
+        int rc = decode_with_capacity(cb, cl, N);
+        checks++;
+        if (rc == -999) { failed++; fprintf(stderr, "  FAIL: OCT %s wrote past capacity\n", muts[i].name); }
+        else if (rc == 0) { failed++; fprintf(stderr, "  FAIL: OCT %s accepted\n", muts[i].name); }
+        else fprintf(stderr, "  OK OCT %s rejected\n", muts[i].name);
+    }
+    /* truncations: every prefix of the block must be refused */
+    for (size_t cut = CPENC_HEADER_SIZE; cut < cl; cut += (cl - CPENC_HEADER_SIZE) / 13 + 1) {
+        memcpy(cb, base, cut);
+        int rc = decode_with_capacity(cb, cut, N);
+        checks++;
+        if (rc == -999) { failed++; fprintf(stderr, "  FAIL: OCT truncated at %zu wrote past capacity\n", cut); }
+        else if (rc == 0) { failed++; fprintf(stderr, "  FAIL: OCT truncated at %zu accepted\n", cut); }
+    }
+    free(cb); free(base); free(src);
+}
+
 int main(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -305,6 +372,13 @@ int main(void) {
         gen_source_text(defs, n);
         try_dataset("source-like text", defs, n);
         free(defs);
+    }
+    {
+        size_t n = 65536;
+        uint8_t *lc = malloc(n);
+        gen_lowctx_text(lc, n);
+        try_dataset("low-context text", lc, n);
+        free(lc);
     }
     {
         size_t n = 131072;
@@ -346,11 +420,13 @@ int main(void) {
         free(mix);
     }
     CHK(covered_bwt, "the BWT branch was exercised (the regression this file exists for)");
+    CHK(covered_oct, "the octree (OCT) branch was exercised");
 
     printf("[cap2] dishonest blocks\n");
     dishonest_hex();
     dishonest_bwt();
     dishonest_bwt2();
+    dishonest_ctx();
     {
         /* The fuzzer's find: a valid BWT block whose 4-byte primary index is
          * replaced by a value far outside the block.  bwt_dec walked the LF

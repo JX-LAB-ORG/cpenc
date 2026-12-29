@@ -109,6 +109,24 @@ static void gen_u32table(uint8_t *b, size_t n) {
     }
 }
 
+/* Ten-word xorshift text: the low-context shape OCT picks (same generator
+ * as [c16]).  Its tail matters: the last bytes are a run of spaces after
+ * the final word. */
+static void gen_oct_words(uint8_t *b, size_t n) {
+    static const char *words[10] = {"the","compress","container","disk",
+        "partition","delta","transpose","huffman","stride","memory"};
+    uint64_t st = 0xDEADBEEFCAFEF00Dull;
+    size_t o = 0;
+    while (o < n) {
+        const char *w = words[(st >> 40) % 10];
+        st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+        size_t len = strlen(w);
+        if (o + len + 1 > n) break;
+        memcpy(b + o, w, len); o += len; b[o++] = ' ';
+    }
+    memset(b + o, ' ', n - o);
+}
+
 int main(void) {
     printf("[c1] boundary sizes roundtrip\n");
     size_t sizes[] = {1, 2, 3, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129,
@@ -730,6 +748,94 @@ int main(void) {
         }
         CHK(ok_all, "a v7 block written by the new encoder still decodes");
         free(in); free(out);
+    }
+
+    printf("[c16] v10 3D Morton octree model (0xF7) round-trip\n");
+    {
+        /* Ten-word xorshift text: a low-context 3D point shape the octree
+         * bucket model handles well.  It must pick OCT, round-trip, and
+         * refuse a flipped payload bit via the v8 CRC. */
+        size_t n = 65536;
+        uint8_t *in = malloc(n), *out = malloc(n);
+        int okc = in && out;
+        if (okc) {
+            static const char *words[10] = {"the","compress","container","disk",
+                "partition","delta","transpose","huffman","stride","memory"};
+            uint64_t st = 0xDEADBEEFCAFEF00Dull;
+            size_t o = 0;
+            while (o < n) {
+                const char *w = words[(st >> 40) % 10];
+                st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+                size_t len = strlen(w);
+                if (o + len + 1 > n) break;
+                memcpy(in + o, w, len); o += len; in[o++] = ' ';
+            }
+            memset(in + o, ' ', n - o);
+        }
+        size_t mc = cpenc_max_compressed_size(n);
+        uint8_t *c = okc ? malloc(mc) : NULL;
+        size_t cl = mc;
+        if (!c || cpenc_compress(in, n, c, &cl, 2) != 0) okc = 0;
+        if (okc && c[3] != CPENC_STRIDE_OCT) {
+            fprintf(stderr, "  FAIL: low-context text picked stride 0x%02X, not OCT\n", c[3]);
+            okc = 0;
+        }
+        if (okc) {
+            size_t dl = n;
+            if (cpenc_decompress(c, cl, out, &dl) != 0 || dl != n ||
+                memcmp(out, in, n)) okc = 0;
+        }
+        CHK(okc, "low-context text picks OCT (0xF7) and round-trips");
+        if (okc && cl > CPENC_HEADER_SIZE + 6) {
+            /* flip a byte in the table/bitstream region, not the trailer */
+            c[CPENC_HEADER_SIZE + 2] ^= 0x01;
+            size_t dl = n;
+            CHK(cpenc_decompress(c, cl, out, &dl) != 0,
+                "OCT payload corruption is refused");
+        }
+        free(in); free(out); free(c);
+    }
+
+    printf("[c17] OCT unique-leaf fast path: final byte and speculative next context\n");
+    {
+        /* Two 512KiB slices that historically broke the eager unique-leaf
+         * decoder:
+         *  - 2MiB generation, offset 1572864: the last output byte's next
+         *    3-byte context never occurs in the tree.
+         *  - 8MiB generation, offset 7864320: a repeated context's bucket
+         *    ends on the final byte, so precomputing that bucket's next
+         *    context fails even though that occurrence may never be visited.
+         * Both must pick OCT and round-trip byte-exactly. */
+        const size_t n = 524288;
+        const size_t big_n = 8u << 20;
+        uint8_t *big = malloc(big_n), *in = malloc(n), *out = malloc(n);
+        int ok17 = big && in && out;
+        if (ok17) {
+            const size_t gen_n[2] = {2u << 20, 8u << 20};
+            const size_t offs[2]  = {1572864, 7864320};
+            for (int k = 0; k < 2 && ok17; k++) {
+                gen_oct_words(big, gen_n[k]);
+                memcpy(in, big + offs[k], n);
+                size_t mc = cpenc_max_compressed_size(n);
+                uint8_t *c = malloc(mc);
+                size_t cl = mc;
+                if (!c || cpenc_compress(in, n, c, &cl, 2) != 0) { ok17 = 0; free(c); break; }
+                if (c[3] != CPENC_STRIDE_OCT) {
+                    fprintf(stderr, "  FAIL slice %d: stride 0x%02X, not OCT\n", k, c[3]);
+                    ok17 = 0;
+                } else {
+                    size_t dl = n;
+                    if (cpenc_decompress(c, cl, out, &dl) != 0 || dl != n ||
+                        memcmp(out, in, n)) {
+                        fprintf(stderr, "  FAIL slice %d: OCT round-trip mismatch\n", k);
+                        ok17 = 0;
+                    }
+                }
+                free(c);
+            }
+        }
+        CHK(ok17, "OCT tail-context slices pick OCT and round-trip");
+        free(big); free(in); free(out);
     }
 
     printf("\n=== %d failures ===\n", failed);
