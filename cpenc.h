@@ -9,7 +9,7 @@ extern "C" {
 
 /* ─── CPEnc block header (12 + stride bytes + optional CRC) ──── */
 #define CPENC_MAGIC   0x4350   /* 'CP' */
-#define CPENC_VERSION 10       /* what each version added:
+#define CPENC_VERSION 11       /* what each version added:
                                 * v2: stride remainder bytes in stream;
                                 * v3: 1 lag byte before orders (lag delta);
                                 * v4: stride 0xFE = hex-ascii to binary layer;
@@ -29,7 +29,12 @@ extern "C" {
                                 *     without verification;
                                 * v10: stride 0xF7 = 3D Morton octree
                                 *     context-bucket model (MTF+RLE0, range
-                                *     coded). */
+                                *     coded);
+                                * v11: stride 0xF6 = Kraken-Lite (3-Rep LZ,
+                                *     sub-log2 offsets, 4-way Huffman),
+                                *     0xFD adaptive coalesced segments,
+                                *     0xF5 immutable base + append-only range
+                                *     patches; BWT/REF/OCT decoders removed. */
 #define CPENC_STRIDE_RAW 0xFF  /* RAW passthrough stride */
 #define CPENC_STRIDE_HEX 0xFE  /* hex-ascii text: 2:1 to binary + sep table */
 #define CPENC_STRIDE_SEG 0xFD  /* segmented: per-segment lag+stride */
