@@ -37,6 +37,8 @@ test: cpenc.o cpool.o test/cpenc_test.c test/cpenc_roundtrip_test.c test/cpenc_c
 	./test/cpool_test
 	cc $(CFLAGS) test/cpool_disk_test.c cpool.o cpenc.o -lm -lpthread -o test/cpool_disk_test
 	./test/cpool_disk_test
+	cc $(CFLAGS) test/cpool_ood_cache_test.c cpool.o cpenc.o -lm -lpthread -o test/cpool_ood_cache_test
+	./test/cpool_ood_cache_test
 	cc $(CFLAGS) test/cpenc_rle_test.c cpenc.c -lm -o test/cpenc_rle_test
 	./test/cpenc_rle_test
 	cc $(CFLAGS) test/cpenc_capacity_test.c cpenc.o -lm -o test/cpenc_capacity_test
@@ -74,4 +76,4 @@ fuzz-rt:
 	sh test/fuzz_rt.sh $(SECS)
 
 clean:
-	rm -f *.o *.so test/cpenc_test test/cpool_test test/fuzz_seed test/fuzz_cpenc test/fuzz_roundtrip test/bench_cpenc test/cpenc_verify test/cpenc_bisect test/cpenc_rle_test test/cpenc_capacity_test test/cpenc_range_test test/cpenc_segment_test test/avx2_lut_check
+	rm -f *.o *.so test/cpenc_test test/cpool_test test/cpool_disk_test test/cpool_ood_cache_test test/cpenc_roundtrip_test test/fuzz_seed test/fuzz_cpenc test/fuzz_roundtrip test/bench_cpenc test/cpenc_verify test/cpenc_bisect test/cpenc_rle_test test/cpenc_capacity_test test/cpenc_range_test test/cpenc_segment_test test/avx2_lut_check

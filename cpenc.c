@@ -1,6 +1,7 @@
 #include "cpenc.h"
 #include "kl_codec.h"
 #include <pthread.h>
+#include <sys/mman.h>
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
 #ifndef HWCAP_CRC32
@@ -1004,6 +1005,125 @@ void cpenc_set_parallel_hook(cpenc_par_for_fn par_for, void *user) {
     g_par_user = user;
 }
 
+/* ─── OOD-compatible Large Allocator & Per-Thread Scratch Cache ────────── */
+static cpenc_alloc_fn g_alloc_hook = NULL;
+static cpenc_free_fn  g_free_hook  = NULL;
+static void          *g_alloc_user = NULL;
+
+void cpenc_set_alloc_hook(cpenc_alloc_fn alloc_fn, cpenc_free_fn free_fn, void *user) {
+    g_alloc_hook = alloc_fn;
+    g_free_hook  = free_fn;
+    g_alloc_user = user;
+}
+
+static void *cpenc_big_alloc(size_t sz, size_t *out_cap) {
+    if (sz == 0) sz = 1;
+    if (g_alloc_hook && g_free_hook) {
+        void *p = g_alloc_hook(sz, g_alloc_user);
+        if (p) { if (out_cap) *out_cap = sz; return p; }
+    }
+#if defined(__linux__)
+    if (sz >= (256u << 10)) {
+        size_t aligned = (sz + 4095u) & ~(size_t)4095u;
+        void *p = mmap(NULL, aligned, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+#ifdef MADV_HUGEPAGE
+            if (aligned >= (2u << 20)) (void)madvise(p, aligned, MADV_HUGEPAGE);
+#endif
+            if (out_cap) *out_cap = aligned;
+            return p;
+        }
+    }
+#endif
+    void *p = malloc(sz);
+    if (out_cap) *out_cap = p ? sz : 0;
+    return p;
+}
+
+/* 2 reusable TLS scratch slabs per thread (eliminates malloc/page-faults on hot path). */
+typedef struct {
+    uint8_t      *ptr[2];
+    size_t        cap[2];
+    int           in_use[2];
+    cpenc_free_fn free_fn[2];
+    void         *free_user[2];
+} CpencTlsScratch;
+
+static pthread_key_t  g_tls_key;
+static pthread_once_t g_tls_once = PTHREAD_ONCE_INIT;
+
+static void cpenc_tls_free_slot(CpencTlsScratch *ts, int i) {
+    if (!ts->ptr[i]) return;
+    if (ts->free_fn[i]) ts->free_fn[i](ts->ptr[i], ts->cap[i], ts->free_user[i]);
+#if defined(__linux__)
+    else if (ts->cap[i] >= (256u << 10) && (ts->cap[i] & 4095u) == 0)
+        munmap(ts->ptr[i], ts->cap[i]);
+#endif
+    else free(ts->ptr[i]);
+    ts->ptr[i] = NULL; ts->cap[i] = 0;
+    ts->free_fn[i] = NULL; ts->free_user[i] = NULL;
+}
+
+static void cpenc_tls_dtor(void *arg) {
+    CpencTlsScratch *ts = (CpencTlsScratch *)arg;
+    if (!ts) return;
+    for (int i = 0; i < 2; i++) cpenc_tls_free_slot(ts, i);
+    free(ts);
+}
+
+static void cpenc_tls_init_key(void) {
+    pthread_key_create(&g_tls_key, cpenc_tls_dtor);
+}
+
+static uint8_t *cpenc_scratch_get(size_t need, int *slot_out) {
+    pthread_once(&g_tls_once, cpenc_tls_init_key);
+    CpencTlsScratch *ts = (CpencTlsScratch *)pthread_getspecific(g_tls_key);
+    if (!ts) {
+        ts = (CpencTlsScratch *)calloc(1, sizeof(*ts));
+        if (!ts) { *slot_out = -1; return (uint8_t *)malloc(need ? need : 1); }
+        pthread_setspecific(g_tls_key, ts);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!ts->in_use[i]) {
+            if (ts->cap[i] < need) {
+                cpenc_tls_free_slot(ts, i);
+                size_t got = 0;
+                uint8_t *np = (uint8_t *)cpenc_big_alloc(need, &got);
+                if (!np) { *slot_out = -1; return NULL; }
+                ts->ptr[i] = np;
+                ts->cap[i] = got;
+                ts->free_fn[i] = (g_alloc_hook && g_free_hook) ? g_free_hook : NULL;
+                ts->free_user[i] = g_alloc_user;
+            }
+            ts->in_use[i] = 1;
+            *slot_out = i;
+            return ts->ptr[i];
+        }
+    }
+    *slot_out = -1;
+    return (uint8_t *)malloc(need ? need : 1);
+}
+
+static void cpenc_scratch_put(uint8_t *p, int slot) {
+    if (!p) return;
+    if (slot >= 0 && slot < 2) {
+        CpencTlsScratch *ts = (CpencTlsScratch *)pthread_getspecific(g_tls_key);
+        if (ts) { ts->in_use[slot] = 0; return; }
+    }
+    free(p);
+}
+
+void cpenc_scratch_trim(void) {
+    pthread_once(&g_tls_once, cpenc_tls_init_key);
+    CpencTlsScratch *ts = (CpencTlsScratch *)pthread_getspecific(g_tls_key);
+    if (!ts) return;
+    for (int i = 0; i < 2; i++) {
+        if (!ts->in_use[i]) cpenc_tls_free_slot(ts, i);
+    }
+}
+
+
 typedef struct {
     SegEncJob *jobs;
     int mo; int no_bwt; int no_lz;
@@ -1349,15 +1469,16 @@ typedef struct {
     size_t n[2];
     int rc;
 } SegJob;
-static void *seg_worker(void *arg) {
-    SegJob *j = (SegJob *)arg;
+static void hdec_par_trampoline(size_t idx, void *arg) {
+    SegJob *j = &((SegJob *)arg)[idx];
     j->rc = 0;
+    t_in_worker++;
     for (int k = 0; k < 2; k++) {
         if (!j->n[k]) continue;
         const uint8_t *seg = j->data[k];
         if (h_dec(&seg, j->end[k], j->dst[k], j->n[k])) { j->rc = -1; break; }
     }
-    return NULL;
+    t_in_worker--;
 }
 static int h_dec_seg(const uint8_t **sp, const uint8_t *end, uint8_t *dst, size_t n) {
     const uint8_t *src = *sp;
@@ -1385,7 +1506,6 @@ static int h_dec_seg(const uint8_t **sp, const uint8_t *end, uint8_t *dst, size_
      * default (real hardware scales ~linearly); CPENC_NO_THREADS=1 falls
      * back to sequential where thread scheduling misbehaves (PRoot). */
     SegJob jobs[2];
-    pthread_t th[2];
     for (int k = 0; k < HUFF_SEGS; k++) {
         size_t off = (size_t)k * segn;
         size_t ln = (off + segn <= n) ? segn : n - off;
@@ -1396,19 +1516,16 @@ static int h_dec_seg(const uint8_t **sp, const uint8_t *end, uint8_t *dst, size_
         jobs[w].n[s] = ln;
         jobs[w].rc = 0;
     }
-    if (getenv("CPENC_NO_THREADS")) {
+    if (g_par_for && !t_in_worker && !getenv("CPENC_NO_THREADS")) {
+        g_par_for(2, hdec_par_trampoline, jobs, g_par_user);
+        if (jobs[0].rc || jobs[1].rc) return -1;
+    } else {
         for (int w = 0; w < 2; w++) {
             const uint8_t *s0 = jobs[w].data[0];
             if (jobs[w].n[0] && h_dec(&s0, jobs[w].end[0], jobs[w].dst[0], jobs[w].n[0])) return -1;
             const uint8_t *s1 = jobs[w].data[1];
             if (jobs[w].n[1] && h_dec(&s1, jobs[w].end[1], jobs[w].dst[1], jobs[w].n[1])) return -1;
         }
-    } else {
-        if (pthread_create(&th[0], NULL, seg_worker, &jobs[0]) != 0) return -1;
-        if (pthread_create(&th[1], NULL, seg_worker, &jobs[1]) != 0) return -1;
-        pthread_join(th[0], NULL);
-        pthread_join(th[1], NULL);
-        if (jobs[0].rc || jobs[1].rc) return -1;
     }
     *sp = segp[HUFF_SEGS-1] + lens[HUFF_SEGS-1];
     return 0;
@@ -3566,35 +3683,36 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
     uint8_t orders[8];
     for(int g=0;g<stride;g++){if(p>=edd)return-1;orders[g]=*p++;}
 
-    uint8_t *trans = (stride==1) ? d : malloc(orig);
+    int trans_slot = -1;
+    uint8_t *trans = (stride==1) ? d : cpenc_scratch_get(orig, &trans_slot);
     if(!trans) return -2;
     int fused[8] = {0};   /* groups whose un-delta the fused decoder already did */
 
     for(int g=0;g<stride;g++){
-        if(p>=edd){if(stride>1)free(trans);return-1;}
+        if(p>=edd){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
         uint8_t tag=*p++;
         uint8_t *gp=trans+g*gs;
 
         if(tag==3){
-            if(REMAIN(p,edd)<4){if(stride>1)free(trans);return-1;}
+            if(REMAIN(p,edd)<4){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             uint32_t rl=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
-            if(rl!=gs||REMAIN(p,edd)<rl){if(stride>1)free(trans);return-1;}
+            if(rl!=gs||REMAIN(p,edd)<rl){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             memcpy(gp,p,rl);p+=rl;
         }else if(tag==0){
-            if(REMAIN(p,edd)<6){if(stride>1)free(trans);return-1;}
+            if(REMAIN(p,edd)<6){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             uint32_t tgs=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
             uint8_t val=*p++;p++;
-            if(tgs!=gs){if(stride>1)free(trans);return-1;}
+            if(tgs!=gs){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             memset(gp,val,gs);
         }else if(tag==1){
-            if(REMAIN(p,edd)<6){if(stride>1)free(trans);return-1;}
+            if(REMAIN(p,edd)<6){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             uint32_t tgs=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
             uint8_t nz1=*p++;int nz=nz1+1;
-            if(nz>256){if(stride>1)free(trans);return-1;}
+            if(nz>256){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             int nbits=1;while((1<<nbits)<nz&&nbits<HUFF_MAX)nbits++;
             uint8_t lut[256];
-            for(int i=0;i<nz;i++){if(p>=edd){if(stride>1)free(trans);return-1;}lut[i]=*p++;}
-            if(tgs!=gs){if(stride>1)free(trans);return-1;}
+            for(int i=0;i<nz;i++){if(p>=edd){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}lut[i]=*p++;}
+            if(tgs!=gs){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             /* Use fast 32-bit batch decode when nbits <= 8 */
             if(nbits <= 8){
                 uint32_t mask = (uint32_t)((1 << nbits) - 1);
@@ -3661,34 +3779,34 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
         }else if(tag==6){
             /* bit planes: [8 markers][per plane: 1 value byte | pn packed
              * bytes | 4-byte count + (gap LEB, byte)*] */
-            if(REMAIN(p,edd)<8){if(stride>1)free(trans);return-1;}
+            if(REMAIN(p,edd)<8){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             const uint8_t *mk=p; p+=8;
             size_t pn_bp=(gs+7)/8;
             memset(gp,0,gs);
             for(int b=0;b<8;b++){
                 if(mk[b]==0){
-                    if(p>=edd){if(stride>1)free(trans);return-1;}
+                    if(p>=edd){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                     if(*p++) for(size_t i2=0;i2<gs;i2++) gp[i2]|=(uint8_t)(1u<<b);
                 }else if(mk[b]==1){
-                    if(REMAIN(p,edd)<pn_bp){if(stride>1)free(trans);return-1;}
+                    if(REMAIN(p,edd)<pn_bp){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                     for(size_t i2=0;i2<gs;i2++)
                         if((p[i2>>3]>>(i2&7))&1) gp[i2]|=(uint8_t)(1u<<b);
                     p+=pn_bp;
                 }else{
-                    if(REMAIN(p,edd)<4){if(stride>1)free(trans);return-1;}
+                    if(REMAIN(p,edd)<4){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                     uint32_t nz=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
                     uint32_t prev=0;
                     for(uint32_t k=0;k<nz;k++){
                         uint32_t g2=0,sh2=0;
                         for(;;){
-                            if(p>=edd||sh2>=32){if(stride>1)free(trans);return-1;}
+                            if(p>=edd||sh2>=32){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                             uint8_t bb=*p++;
                             g2|=(uint32_t)(bb&0x7F)<<sh2;
                             if(!(bb&0x80))break;
                             sh2+=7;
                         }
                         prev+=g2;
-                        if(prev>=pn_bp||p>=edd){if(stride>1)free(trans);return-1;}
+                        if(prev>=pn_bp||p>=edd){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                         uint8_t v=*p++;
                         for(int j2=0;j2<8;j2++) if((v>>j2)&1){
                             size_t idx=(size_t)prev*8+j2;
@@ -3700,47 +3818,47 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
             }
         }else if(tag==5){
             /* const + exceptions: [val][nex][pos LEB128][values] */
-            if(REMAIN(p,edd)<6){if(stride>1)free(trans);return-1;}
+            if(REMAIN(p,edd)<6){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             uint16_t cval=(uint16_t)(p[0]|(p[1]<<8));p+=2;
             uint32_t nex=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
-            if(nex>gs){if(stride>1)free(trans);return-1;}
+            if(nex>gs){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             memset(gp,cval,gs);
             uint32_t pos=0;
             for(uint32_t k=0;k<nex;k++){
                 uint32_t gap=0,shift=0;
                 for(;;){
-                    if(p>=edd||shift>28){if(stride>1)free(trans);return-1;}
+                    if(p>=edd||shift>28){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                     uint8_t b=*p++;
                     gap|=(uint32_t)(b&0x7F)<<shift;
                     if(!(b&0x80))break;
                     shift+=7;
                 }
                 pos = (k == 0) ? gap : (pos + 1 + gap);
-                if(p>=edd||pos>=gs){if(stride>1)free(trans);return-1;}
+                if(p>=edd||pos>=gs){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 gp[pos]=*p++;
             }
         }else if(tag==4){
             /* RLE: decode runs and vals sub-blocks, alternate fill */
-            if(p>=edd){if(stride>1)free(trans);return-1;}
+            if(p>=edd){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             uint8_t st=*p++;
             size_t rb_cap = rle_max_run_bytes(gs);   /* encoded run bytes */
             uint32_t *runs_buf = malloc(rb_cap*sizeof(uint32_t));
             uint8_t *vals_buf = malloc(gs);
             uint8_t *scratch = malloc(gs);
-            if(!runs_buf||!vals_buf||!scratch){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+            if(!runs_buf||!vals_buf||!scratch){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             size_t nr=0,nv=0;
             if(st==0){
-                if(REMAIN(p,edd)<6){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(REMAIN(p,edd)<6){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 uint32_t tgs=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
                 uint8_t val=*p++;p++;
-                if(tgs>rb_cap){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(tgs>rb_cap){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 for(size_t k=0;k<tgs;k++)runs_buf[nr++]=(uint32_t)val;
             }else if(st==1){
-                if(REMAIN(p,edd)<6){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(REMAIN(p,edd)<6){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 uint32_t tgs=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
                 uint8_t nz1=*p++;int nz=nz1+1;
-                uint8_t lut[256];for(int i=0;i<nz;i++){if(p>=edd){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}lut[i]=*p++;}
-                if(tgs>rb_cap){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                uint8_t lut[256];for(int i=0;i<nz;i++){if(p>=edd){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}lut[i]=*p++;}
+                if(tgs>rb_cap){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 int nbits=1;while((1<<nbits)<nz&&nbits<12)nbits++;
                 uint64_t rbuf=0;int rbc=0;
                 size_t i=0;
@@ -3775,20 +3893,20 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
                 }
             }else if(st==2){
                 /* huffman sub-block: symbol count lives in the stream header */
-                if(REMAIN(p,edd)<264){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(REMAIN(p,edd)<264){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 uint32_t rn=(uint32_t)p[256]|((uint32_t)p[257]<<8)|((uint32_t)p[258]<<16)|((uint32_t)p[259]<<24);
                 /* Two different bounds: rn counts entries in runs_buf (sized
                  * rb_cap) and bytes written into scratch (sized gs).  For a
                  * small group rb_cap is the larger of the two — its +8 slack
                  * dominates — so checking only rb_cap let h_dec write past
                  * scratch. */
-                if(rn>rb_cap||rn>gs){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
-                if(h_dec(&p,edd,scratch,rn)<0){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(rn>rb_cap||rn>gs){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
+                if(h_dec(&p,edd,scratch,rn)<0){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 for(size_t k=0;k<rn;k++)runs_buf[nr++]=(uint32_t)scratch[k];
             }else if(st==3){
-                if(REMAIN(p,edd)<4){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(REMAIN(p,edd)<4){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 uint32_t rl=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
-                if(rl>rb_cap||REMAIN(p,edd)<rl){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(rl>rb_cap||REMAIN(p,edd)<rl){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 for(size_t k=0;k<rl;k++)runs_buf[nr++]=(uint32_t)p[k];
                 p+=rl;
             }else if(st==4){
@@ -3796,27 +3914,27 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
                 /* Capacity is scratch's gs, not rb_cap: the two differ for
                  * small groups, and ASan caught the memset in sub5_decode
                  * writing two bytes past a 4-byte scratch. */
-                if(sub5_decode(&p,edd,scratch,gs,&tlen)!=0){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
-                if(tlen>rb_cap){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(sub5_decode(&p,edd,scratch,gs,&tlen)!=0){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
+                if(tlen>rb_cap){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 for(size_t k=0;k<tlen;k++)runs_buf[nr++]=(uint32_t)scratch[k];
             }
             /* vals sub-block */
 
-            if(p>=edd){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+            if(p>=edd){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
             st=*p++;
 
             if(st==0){
-                if(REMAIN(p,edd)<6){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(REMAIN(p,edd)<6){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 uint32_t tgs=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
                 uint8_t val=*p++;p++;
-                if(tgs>gs){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(tgs>gs){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 for(size_t k=0;k<tgs;k++)vals_buf[nv++]=(uint8_t)val;
             }else if(st==1){
-                if(REMAIN(p,edd)<6){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(REMAIN(p,edd)<6){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 uint32_t tgs=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
                 uint8_t nz1=*p++;int nz=nz1+1;
-                uint8_t lut[256];for(int i=0;i<nz;i++){if(p>=edd){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}lut[i]=*p++;}
-                if(tgs>gs){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                uint8_t lut[256];for(int i=0;i<nz;i++){if(p>=edd){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}lut[i]=*p++;}
+                if(tgs>gs){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 int nbits=1;while((1<<nbits)<nz&&nbits<12)nbits++;
                 uint64_t rbuf=0;int rbc=0;
                 size_t i=0;
@@ -3850,19 +3968,19 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
                     vals_buf[nv++]=(uint8_t)(idx<nz?lut[idx]:lut[0]);
                 }
             }else if(st==2){
-                if(REMAIN(p,edd)<264){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(REMAIN(p,edd)<264){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 uint32_t rn=(uint32_t)p[256]|((uint32_t)p[257]<<8)|((uint32_t)p[258]<<16)|((uint32_t)p[259]<<24);
-                if(rn>gs){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
-                if(h_dec(&p,edd,vals_buf,rn)<0){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(rn>gs){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
+                if(h_dec(&p,edd,vals_buf,rn)<0){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 nv=rn;
             }else if(st==3){
-                if(REMAIN(p,edd)<4){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(REMAIN(p,edd)<4){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 uint32_t rl=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);p+=4;
-                if(rl>gs||REMAIN(p,edd)<rl){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(rl>gs||REMAIN(p,edd)<rl){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 memcpy(vals_buf,p,rl);nv=rl;p+=rl;
             }else if(st==4){
                 uint32_t tlen=0;
-                if(sub5_decode(&p,edd,vals_buf,gs,&tlen)!=0){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                if(sub5_decode(&p,edd,vals_buf,gs,&tlen)!=0){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                 nv=tlen;
             }
             /* alternate fill: run zeros, then value */
@@ -3872,14 +3990,14 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
                 uint32_t r=0,shift=0;
 
                 for(;;){
-                    if(ri>=nr){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                    if(ri>=nr){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                     uint8_t b=(uint8_t)runs_buf[ri++];
                     if(b<255){r=(uint32_t)b;break;}
                     r=255;
                     /* escape: remainder in LEB128 — accumulate with + (r is
                      * preset 255 whose bits are all set; |= would no-op) */
                     for(;;){
-                        if(ri>=nr||shift>28){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                        if(ri>=nr||shift>28){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                         uint8_t c2=(uint8_t)runs_buf[ri++];
                         r+=(uint32_t)(c2&0x7F)<<shift;
                         if(!(c2&0x80))break;
@@ -3890,7 +4008,7 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
                 if(r>gs-di)r=(uint32_t)(gs-di);
                 memset(gp+di,0,r);di+=r;
                 if(di<gs){
-                    if(vi>=nv){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)free(trans);return-1;}
+                    if(vi>=nv){free(runs_buf);free(vals_buf);free(scratch);if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
                     gp[di++]=vals_buf[vi++];
                 }
             }
@@ -3913,7 +4031,7 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
                 fused[g] = 1;
             }
             else                     hrc = h_dec(&p,edd,gp,gs);
-            if(hrc<0){if(stride>1)free(trans);return-1;}
+            if(hrc<0){if(stride>1)cpenc_scratch_put(trans, trans_slot);return-1;}
         }
     }
     /* v2: read the stride remainder tail bytes (never delta-coded) */
@@ -3921,7 +4039,7 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
         size_t gend = gs * (size_t)stride;
         if (orig > gend) {
             size_t rem = orig - gend;
-            if (REMAIN(p,edd) < rem) { if (stride > 1) free(trans); return -1; }
+            if (REMAIN(p,edd) < rem) { if (stride > 1) cpenc_scratch_put(trans, trans_slot); return -1; }
             memcpy(trans + gend, p, rem);
             p += rem;
         }
@@ -3933,7 +4051,7 @@ static int cpenc_decompress_body(const void *sv, size_t sl, void *dv, size_t *dl
      * stride==1, so the fused group is group 0. */
     for(int g=0;g<stride;g++)
         if(!fused[g]) dd(trans+g*gs,gs,orders[g]);
-    if(stride>1){ur(trans,d,orig,stride);free(trans);}
+    if(stride>1){ur(trans,d,orig,stride);cpenc_scratch_put(trans, trans_slot);}
     /* v3: undo lag-delta (applied pre-transpose on the raw byte order) */
     if(lag_idx){
         for(size_t i=(size_t)lag_idx;i<orig;i++) d[i]+=d[i-(size_t)lag_idx];

@@ -219,6 +219,18 @@ typedef void (*cpenc_par_fn)(size_t idx, void *ctx);
 typedef void (*cpenc_par_for_fn)(size_t n_tasks, cpenc_par_fn fn, void *ctx, void *user);
 void cpenc_set_parallel_hook(cpenc_par_for_fn par_for, void *user);
 
+/* Optional external allocator hook (e.g. libood ood_arena / 2 MiB THP pool).
+ * When unset, large scratch allocations (>= 256 KiB) use mmap + MADV_HUGEPAGE
+ * so libood_engine.so automatically intercepts and backs them with 2 MiB THP. */
+typedef void *(*cpenc_alloc_fn)(size_t bytes, void *user);
+typedef void  (*cpenc_free_fn)(void *ptr, size_t bytes, void *user);
+void cpenc_set_alloc_hook(cpenc_alloc_fn alloc_fn, cpenc_free_fn free_fn, void *user);
+
+/* Release the calling thread's cached TLS scratch buffers (also released
+ * automatically on thread exit). */
+void cpenc_scratch_trim(void);
+
+
 #ifdef __cplusplus
 }
 #endif
