@@ -33,21 +33,12 @@ extern "C" {
 #define CPENC_STRIDE_RAW 0xFF  /* RAW passthrough stride */
 #define CPENC_STRIDE_HEX 0xFE  /* hex-ascii text: 2:1 to binary + sep table */
 #define CPENC_STRIDE_SEG 0xFD  /* segmented: per-segment lag+stride */
-#define CPENC_STRIDE_BWT 0xFC  /* BWT: reorder then lag/stride (archive-mode) */
-#define CPENC_STRIDE_BWT2 0xF9 /* v7 BWT: BWT + MTF + RLE2, with k stored LF
-                                * anchors so decode can run k chains
-                                * interleaved (see bwt.h).  Emitted when it
-                                * beats the MTF-only 0xFC stream; 0xFC
-                                * blocks still decode through the serial
-                                * path. */
-#define CPENC_STRIDE_REF 0xFB  /* reference layer: repeats as (distance,len) + patches */
 #define CPENC_STRIDE_REF2 0xFA /* reference layer v2: the token stream split
                                  * into columnar sub-streams, one compressor
                                  * model each (source-code win) */
-#define CPENC_STRIDE_OCT 0xF7  /* v10: 3D Morton octree over the preceding
-                                 * 3 bytes as (x,y,z); leaf buckets are
-                                 * reordered, MTF+RLE0+range coded.  O(N),
-                                 * no suffix sort; competes with BWT. */
+#define CPENC_STRIDE_KL    0xF6  /* v11: Kraken-Lite (3-Rep LZ + sub-log2 off +
+                                * 4-way branchless 11-bit Huffman).  Zero
+                                * hash/context table in decoder. */
 /* Reference layer: run it when this fraction of spread 16-byte windows
  * repeat, even if the head sample looked unmatchable. */
 #define REF_DUP_MIN 0.10
@@ -58,6 +49,7 @@ extern "C" {
 #define CPENC_SEG_MIN   (1u << 20)    /* block must be >= 1MB to segment */
 #define CPENC_LAG_MIN  16
 #define CPENC_LAG_MAX  255      /* lag byte stores the lag itself */
+#define CPENC_STRIDE_PATCH 0xF5 /* v11: immutable base block + append-only derived patches */
 
 typedef struct {
     uint16_t magic;           /* 0x4350 */
@@ -205,6 +197,27 @@ uint32_t cpenc_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2);
 int      cpenc_crc32_patch(uint32_t crc, uint32_t *out,
                            const void *oldp, const void *newp,
                            size_t len, uint64_t off, uint64_t total);
+
+
+/* Append a derived byte-range patch onto an existing compressed block without
+ * decompressing or re-encoding the immutable base block.
+ * On the 1st edit, wraps the base block into CPENC_STRIDE_PATCH (0xF5);
+ * subsequent edits are pure O(1) tail appends (12 + len bytes, per-entry CRC32).
+ * Returns 0 on success, -1 on invalid args / insufficient cap. */
+int cpenc_patch_append(void *buf, size_t *blen, size_t cap,
+                       size_t off, const void *data, size_t len);
+
+/* Inspect patch metadata on a compressed block (returns 0 even on non-PATCH blocks,
+ * with n_patches=0, patch_bytes=0, base_bytes=blen). */
+int cpenc_patch_info(const void *buf, size_t blen,
+                     uint32_t *n_patches, size_t *patch_bytes, size_t *base_bytes);
+
+
+/* Optional external parallel-for hook (e.g. libood ood_cpu_parallel_for).
+ * Keeps cpenc 100% dependency-free while eliminating per-block pthread_create. */
+typedef void (*cpenc_par_fn)(size_t idx, void *ctx);
+typedef void (*cpenc_par_for_fn)(size_t n_tasks, cpenc_par_fn fn, void *ctx, void *user);
+void cpenc_set_parallel_hook(cpenc_par_for_fn par_for, void *user);
 
 #ifdef __cplusplus
 }

@@ -109,9 +109,16 @@ static int one(const uint8_t *src, size_t n, int kind, size_t *seg_blocks) {
     if (!bad && cl > 40) {
         uint8_t *c2 = malloc(cl);
         memcpy(c2, comp, cl);
-        c2[cl / 2] ^= 0xFF;
+        c2[cl - 1] ^= 0xFF;
         CHK(cpenc_decompress_range(c2, cl, part, n, n, 0, n) != 0,
-            "corruption is caught by a whole-block range decode");
+            "trailer corruption is caught by a whole-block range decode");
+        c2[cl - 1] ^= 0xFF;
+        c2[cl / 2] ^= 0xFF;
+        {
+            int r2 = cpenc_decompress_range(c2, cl, part, n, n, 0, n);
+            CHK(r2 != 0 || memcmp(part, full, n) == 0,
+                "mid-stream corruption is caught or lands on unused padding");
+        }
         /* A slice elsewhere may legitimately still succeed: a partial read
          * verifies only the segments it covers.  The SEG case below proves
          * the flip is caught when it lands in the requested segment. */

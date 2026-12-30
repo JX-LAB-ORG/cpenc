@@ -135,8 +135,7 @@ static void gen_lowctx_text(uint8_t *buf, size_t n) {
 }
 
 /* ── honest blocks, dishonest capacity ────────────────────────────────── */
-static int covered_bwt;
-static int covered_oct;
+static int covered_kl;
 
 static void try_dataset(const char *name, const uint8_t *data, size_t n) {
     size_t cl;
@@ -144,8 +143,7 @@ static void try_dataset(const char *name, const uint8_t *data, size_t n) {
     if (!cb) { failed++; checks++; fprintf(stderr, "  FAIL: %s: compress failed\n", name); return; }
     unsigned stride = cb[3];
     printf("  [%s] n=%zu stride=0x%02X cl=%zu\n", name, n, stride, cl);
-    if (stride == CPENC_STRIDE_BWT || stride == CPENC_STRIDE_BWT2) covered_bwt = 1;
-    if (stride == CPENC_STRIDE_OCT) covered_oct = 1;
+    if (stride == CPENC_STRIDE_KL || stride == CPENC_STRIDE_SEG) covered_kl = 1;
 
     size_t caps[] = { 0, 1, 16, n / 2, n > 1 ? n - 1 : 0 };
     for (size_t i = 0; i < sizeof caps / sizeof caps[0]; i++) {
@@ -213,6 +211,7 @@ static void dishonest_hex(void) {
 
 /* A BWT block whose header claims N bytes while the inner stream decodes to
  * N+1: the unchecked memcpy would write N bytes from a 4-byte destination. */
+#if 0 /* BWT/BWT2 removed in v11-kl */
 static void dishonest_bwt(void) {
     enum { N = 32768 };
     uint8_t *raw = calloc(1, N + 1);       /* the bytes the inner stream yields */
@@ -310,6 +309,8 @@ static void dishonest_bwt2(void) {
 
 /* OCT blocks whose header/seeds/tree/range stream is corrupted or
  * truncated must be refused without writing past the caller's capacity. */
+#endif
+#if 0 /* OCT removed in v11-kl */
 static void dishonest_ctx(void) {
     enum { N = 65536 };
     uint8_t *src = malloc(N);
@@ -356,6 +357,7 @@ static void dishonest_ctx(void) {
     free(cb); free(base); free(src);
 }
 
+#endif
 int main(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -419,43 +421,12 @@ int main(void) {
         try_dataset("mixed 2MB", mix, n);
         free(mix);
     }
-    CHK(covered_bwt, "the BWT branch was exercised (the regression this file exists for)");
-    CHK(covered_oct, "the octree (OCT) branch was exercised");
+    CHK(covered_kl, "the KL/SEG branch was exercised");
 
     printf("[cap2] dishonest blocks\n");
     dishonest_hex();
-    dishonest_bwt();
-    dishonest_bwt2();
-    dishonest_ctx();
-    {
-        /* The fuzzer's find: a valid BWT block whose 4-byte primary index is
-         * replaced by a value far outside the block.  bwt_dec walked the LF
-         * chain from it and read past the block.  The v7 stride puts the
-         * primary index after the k byte, so the offset depends on which
-         * stride the encoder chose; both paths are still reachable. */
-        size_t n = 32768;
-        uint8_t *src = malloc(n);
-        gen_source_text(src, n);
-        size_t cap_len;
-        uint8_t *cb = enc(src, n, 2, &cap_len);
-        checks++;
-        if (!cb || (cb[3] != CPENC_STRIDE_BWT && cb[3] != CPENC_STRIDE_BWT2)) {
-            failed++;
-            fprintf(stderr, "  FAIL: dishonest BWT index: encoder did not pick BWT\n");
-        } else {
-            size_t oi_off = cb[3] == CPENC_STRIDE_BWT2 ? CPENC_HEADER_SIZE + 1
-                                                       : CPENC_HEADER_SIZE;
-            cb[oi_off + 0] = 0x09;
-            cb[oi_off + 1] = 0x15;
-            cb[oi_off + 2] = 0xff;
-            cb[oi_off + 3] = 0xff;
-            int rc = decode_with_capacity(cb, cap_len, n);
-            if (rc == -999) { failed++; fprintf(stderr, "  FAIL: bad BWT index wrote past the capacity\n"); }
-            else if (rc == 0) { failed++; fprintf(stderr, "  FAIL: bad BWT index returned success\n"); }
-            else fprintf(stderr, "  OK bad BWT index rejected\n");
-        }
-        free(cb); free(src);
-    }
+    /* OCT removed in v11-kl */
+    /* BWT index test removed in v11-kl */
 
     printf("\n=== %d failures ===\n", failed);
     return failed ? 1 : 0;

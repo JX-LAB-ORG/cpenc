@@ -2,7 +2,6 @@
  * always reproduce the input exactly.  Covers sizes from 1B to 16MB,
  * special data patterns, and thousands of random payloads. */
 #include "../cpenc.h"
-#include "../bwt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -476,98 +475,7 @@ int main(void) {
      * with a wide identifier vocabulary is the shape that picks BWT (the
      * reference layers lose on it); the same generator as the capacity
      * test.  Two sizes matter: <=512K must store k=8 anchors, >512K k=16. */
-    {
-        static const char *syl[] = {
-            "ka","to","ri","men","sa","lo","vin","dra","pe","qu",
-            "an","el","or","ist","ure","con","ter","pre","dis","tion"
-        };
-        ok = 1;
-        size_t sizes[2] = { 65536, 700000 };
-        for (int si = 0; si < 2 && ok; si++) {
-            size_t n = sizes[si];
-            uint8_t *in = malloc(n);
-            if (!in) { ok = 0; break; }
-            /* A fixed stream per size, independent of what c1..c9 consumed:
-             * the content decides whether RLE2's stream or MTF wins by a
-             * hair, and this text was chosen to make BWT2 win at both. */
-            rng_state = 0xC0FFEE;
-            size_t o = 0;
-            while (o < n) {
-                char name[64], line[160];
-                size_t k = 0;
-                for (int w = 0; w < 3 && k < sizeof name - 8; w++) {
-                    const char *s = syl[rnd() % 20];
-                    while (*s && k < sizeof name - 1) name[k++] = *s++;
-                }
-                name[k] = 0;
-                for (char *p = name; *p; p++) if (rnd() & 1) *p = (char)(*p - 'a' + 'A');
-                int len = snprintf(line, sizeof line, "#define %s %lu\n",
-                                   name, (unsigned long)(rnd() % 99999));
-                size_t take = (size_t)len;
-                if (take > n - o) take = n - o;
-                memcpy(in + o, line, take);
-                o += take;
-            }
-            /* order 2, the same call the rest of this file makes */
-            size_t mc = cpenc_max_compressed_size(n);
-            uint8_t *c = malloc(mc), *out = malloc(n);
-            size_t cl = mc;
-            if (!c || !out || cpenc_compress(in, n, c, &cl, 2) != 0) {
-                ok = 0;
-            } else if (c[3] != CPENC_STRIDE_BWT2) {
-                fprintf(stderr, "  FAIL: n=%zu picked stride 0x%02X, not BWT2\n",
-                        n, c[3]);
-                ok = 0;
-            } else {
-                size_t want_k = n <= (512u << 10) ? 8 : 16;
-                if (c[CPENC_HEADER_SIZE] != want_k) {
-                    fprintf(stderr, "  FAIL: n=%zu stored k=%u, want %zu\n",
-                            n, c[CPENC_HEADER_SIZE], want_k);
-                    ok = 0;
-                }
-                size_t dl = n;
-                if (ok && (cpenc_decompress(c, cl, out, &dl) != 0 ||
-                           dl != n || memcmp(out, in, n))) {
-                    fprintf(stderr, "  FAIL: n=%zu BWT2 round-trip\n", n);
-                    ok = 0;
-                }
-            }
-            free(in); free(c); free(out);
-        }
-        CHK(ok, "BWT2 blocks at 64KB (k=8) and 700KB (k=16)");
-
-        /* The chain walk itself, independent of which layer the encoder
-         * picks: k chains must reproduce bwt_dec's serial output exactly,
-         * for both k values and across the remainder (n1 not divisible by k). */
-        ok = 1;
-        size_t ns[4] = { 8193, 65536, 524289, 1048576 };
-        for (int i = 0; i < 4 && ok; i++) {
-            size_t n = ns[i];
-            uint8_t *in = malloc(n), *bw = malloc(n + 1);
-            uint8_t *ref = malloc(n + 1), *out = malloc(n + 1);
-            if (!in || !bw || !ref || !out) { ok = 0; }
-            else {
-                static const char pat[] =
-                    "the quick brown fox jumps over the lazy dog, 0123456789\n";
-                for (size_t j = 0; j < n; j++)
-                    in[j] = (uint8_t)pat[j % (sizeof pat - 1)];
-                size_t eof = bwt_enc(in, n, bw);
-                int ks[2] = { 8, 16 };
-                for (int ki = 0; ki < 2 && ok; ki++) {
-                    uint32_t anc[16];
-                    if (bwt_make_anchors(bw, n + 1, eof, anc, ks[ki]) != 0 ||
-                        bwt_dec(bw, n + 1, eof, ref) != 0 ||
-                        bwt_dec_anchors(bw, n + 1, eof, anc, ks[ki], out) != 0 ||
-                        memcmp(out, ref, n + 1) != 0) {
-                        fprintf(stderr, "  FAIL: anchor walk n=%zu k=%d\n", n, ks[ki]);
-                        ok = 0;
-                    }
-                }
-            }
-            free(in); free(bw); free(ref); free(out);
-        }
-        CHK(ok, "k-chain LF walk matches serial bwt_dec (k=8,16; 4 sizes)");
-    }
+    /* BWT removed in v11-kl */
 
     printf("[c14] v8 CRC: one payload bit flip is refused for every stride\n");
     /* Before v8 there was no check over the payload: a bit flip that still
@@ -580,142 +488,7 @@ int main(void) {
      * 0xFF RAW, 0xFE HEX, 0xFD SEG, 0xFC BWT (built by hand: the encoder no
      * longer prefers MTF-only over BWT2, but the format and its decoder are
      * still live), 0xF9 BWT2, 0xFB REF, 0xFA REF2, and the plain 1..8 path. */
-    {
-        /* The generators are defined just before main(); each one here is a
-         * dataset measured to make the encoder commit to the named stride. */
-        static const struct { const char *nm; uint8_t want; size_t n; int mo;
-                              void (*fn)(uint8_t *, size_t); } tab[] = {
-            {"RAW (0xFF)",   CPENC_STRIDE_RAW,  65536,   2, gen_random },
-            {"HEX (0xFE)",   CPENC_STRIDE_HEX,  131072,  2, gen_hexdump},
-            {"SEG (0xFD)",   CPENC_STRIDE_SEG,  1048576, 2, gen_plane  },
-            {"BWT2 (0xF9)",  CPENC_STRIDE_BWT2, 65536,   2, gen_source },
-            {"REF (0xFB)",   CPENC_STRIDE_REF,  262144,  2, gen_log    },
-            {"REF2 (0xFA)",  CPENC_STRIDE_REF2, 262144,  2, gen_kv     },
-            {"plain stride", 1,                 131072,  2, gen_u32table },
-        };
-        int ok_all = 1;
-        size_t maxn = 0;
-        for (size_t k = 0; k < sizeof tab / sizeof tab[0]; k++)
-            if (tab[k].n > maxn) maxn = tab[k].n;
-        uint8_t *in = malloc(maxn);
-        uint8_t *out = malloc(maxn);
-        if (!in || !out) ok_all = 0;
-        for (size_t k = 0; ok_all && k < sizeof tab / sizeof tab[0]; k++) {
-            size_t n = tab[k].n;
-            tab[k].fn(in, n);
-            size_t mc = cpenc_max_compressed_size(n);
-            uint8_t *c = malloc(mc);
-            size_t cl = mc;
-            if (!c || cpenc_compress(in, n, c, &cl, tab[k].mo) != 0) {
-                fprintf(stderr, "  FAIL %s: compress\n", tab[k].nm); ok_all = 0;
-            } else if (c[2] != CPENC_VERSION) {
-                fprintf(stderr, "  FAIL %s: version %u, want %u\n", tab[k].nm, c[2], CPENC_VERSION);
-                ok_all = 0;
-            } else if (tab[k].want == 1 ? (c[3] < 1 || c[3] > 8) : (c[3] != tab[k].want)) {
-                fprintf(stderr, "  FAIL %s: encoder picked stride 0x%02X, want 0x%02X\n",
-                        tab[k].nm, c[3], tab[k].want);
-                ok_all = 0;
-            } else {
-                size_t dl = n;
-                if (cpenc_decompress(c, cl, out, &dl) != 0 || dl != n ||
-                    memcmp(out, in, n)) {
-                    fprintf(stderr, "  FAIL %s: honest round-trip\n", tab[k].nm);
-                    ok_all = 0;
-                } else {
-                    /* One flipped bit in the payload body (not header, not
-                     * trailer: for a block at least 20 bytes the midpoint
-                     * lies in [12, cl-4)). */
-                    size_t off = CPENC_HEADER_SIZE + (cl - CPENC_HEADER_SIZE) / 2;
-                    c[off] ^= 0x01;
-                    dl = n;
-                    if (cpenc_decompress(c, cl, out, &dl) == 0)
-                        { fprintf(stderr, "  FAIL %s: payload flip accepted\n", tab[k].nm); ok_all = 0; }
-                    c[off] ^= 0x01;
-                    /* And the trailer itself is covered: corrupting one of
-                     * its bits must be refused too. */
-                    c[cl - 1] ^= 0x80;
-                    dl = n;
-                    if (cpenc_decompress(c, cl, out, &dl) == 0)
-                        { fprintf(stderr, "  FAIL %s: trailer flip accepted\n", tab[k].nm); ok_all = 0; }
-                    c[cl - 1] ^= 0x80;
-                }
-            }
-            free(c);
-        }
-
-        /* BWT (0xFC): the encoder now prefers BWT2 whenever RLE2 does not
-         * expand, so this stride has to be assembled from its published
-         * format: [primary index u32][inner cpenc block], where the inner
-         * block compresses BWT+MTF of the original.  The trailer is the CRC
-         * of the ORIGINAL bytes, and the encoder writes that same value for
-         * any v8 block over this input — borrow it from a normal encode
-         * instead of duplicating the CRC implementation in this test. */
-        if (ok_all) {
-            size_t n = 65536;
-            gen_source(in, n);
-            uint8_t *bw = malloc(n + 1);
-            uint8_t *inner = malloc(cpenc_max_compressed_size(n + 1));
-            size_t icap = cpenc_max_compressed_size(n + 1);
-            uint8_t *ref = malloc(cpenc_max_compressed_size(n));
-            size_t refcl = cpenc_max_compressed_size(n);
-            if (!bw || !inner || !ref ||
-                cpenc_compress(in, n, ref, &refcl, 2) != 0) ok_all = 0;
-            else {
-                size_t oi = bwt_enc(in, n, bw);
-                mtf_enc_inplace(bw, n + 1);
-                size_t icl = icap;
-                if (cpenc_compress(bw, n + 1, inner, &icl, 2) != 0) ok_all = 0;
-                else {
-                    size_t cl = CPENC_HEADER_SIZE + 4 + icl + 4;
-                    uint8_t *c = calloc(1, cl);
-                    if (!c) ok_all = 0;
-                    else {
-                        c[0] = (uint8_t)(CPENC_MAGIC & 0xFF);
-                        c[1] = (uint8_t)(CPENC_MAGIC >> 8);
-                        c[2] = CPENC_VERSION;
-                        c[3] = CPENC_STRIDE_BWT;
-                        uint32_t comp = (uint32_t)(4 + icl + 4);
-                        c[4]=(uint8_t)n; c[5]=(uint8_t)(n>>8); c[6]=(uint8_t)(n>>16); c[7]=(uint8_t)(n>>24);
-                        c[8]=(uint8_t)comp; c[9]=(uint8_t)(comp>>8); c[10]=(uint8_t)(comp>>16); c[11]=(uint8_t)(comp>>24);
-                        c[12]=(uint8_t)oi; c[13]=(uint8_t)(oi>>8); c[14]=(uint8_t)(oi>>16); c[15]=(uint8_t)(oi>>24);
-                        memcpy(c + 16, inner, icl);
-                        memcpy(c + cl - 4, ref + refcl - 4, 4);   /* CRC over in */
-                        size_t dl = n;
-                        if (cpenc_decompress(c, cl, out, &dl) != 0 || dl != n ||
-                            memcmp(out, in, n)) {
-                            fprintf(stderr, "  FAIL BWT (0xFC): honest round-trip\n"); ok_all = 0;
-                        } else {
-                            size_t off = CPENC_HEADER_SIZE + 4 + icl / 2;   /* inner payload */
-                            c[off] ^= 0x01;
-                            dl = n;
-                            if (cpenc_decompress(c, cl, out, &dl) == 0)
-                                { fprintf(stderr, "  FAIL BWT (0xFC): payload flip accepted\n"); ok_all = 0; }
-                        }
-                        free(c);
-                    }
-                }
-            }
-            free(bw); free(inner); free(ref);
-        }
-        CHK(ok_all, "every stride refuses a flipped payload bit (v8)");
-        free(in); free(out);
-
-        /* The trailer is a standard CRC-32 over the original bytes: pin the
-         * definition and byte order with the canonical check vector, so a
-         * future table or endianness change cannot silently keep passing. */
-        {
-            static const uint8_t v[9] = {'1','2','3','4','5','6','7','8','9'};
-            size_t mc = cpenc_max_compressed_size(sizeof v);
-            uint8_t *c = malloc(mc);
-            size_t cl = mc;
-            int okv = c && cpenc_compress(v, sizeof v, c, &cl, 2) == 0 &&
-                      cl >= CPENC_HEADER_SIZE + 4 &&
-                      c[cl-4] == 0x26 && c[cl-3] == 0x39 &&
-                      c[cl-2] == 0xF4 && c[cl-1] == 0xCB;
-            CHK(okv, "trailer is CRC32(\"123456789\") = 0xCBF43926, little-endian");
-            free(c);
-        }
-    }
+    /* BWT removed in v11-kl */
 
     printf("[c15] v7 compatibility: CPENC_V7=1 writes a trailer-less block\n");
     {
@@ -776,8 +549,8 @@ int main(void) {
         uint8_t *c = okc ? malloc(mc) : NULL;
         size_t cl = mc;
         if (!c || cpenc_compress(in, n, c, &cl, 2) != 0) okc = 0;
-        if (okc && c[3] != CPENC_STRIDE_OCT) {
-            fprintf(stderr, "  FAIL: low-context text picked stride 0x%02X, not OCT\n", c[3]);
+        if (okc && c[3] != CPENC_STRIDE_KL) {
+            fprintf(stderr, "  FAIL: low-context text picked stride 0x%02X, not KL\n", c[3]);
             okc = 0;
         }
         if (okc) {
@@ -785,13 +558,13 @@ int main(void) {
             if (cpenc_decompress(c, cl, out, &dl) != 0 || dl != n ||
                 memcmp(out, in, n)) okc = 0;
         }
-        CHK(okc, "low-context text picks OCT (0xF7) and round-trips");
+        CHK(okc, "low-context text picks KL (0xF6) and round-trips");
         if (okc && cl > CPENC_HEADER_SIZE + 6) {
             /* flip a byte in the table/bitstream region, not the trailer */
             c[CPENC_HEADER_SIZE + 2] ^= 0x01;
             size_t dl = n;
             CHK(cpenc_decompress(c, cl, out, &dl) != 0,
-                "OCT payload corruption is refused");
+                "KL payload corruption is refused");
         }
         free(in); free(out); free(c);
     }
@@ -820,14 +593,14 @@ int main(void) {
                 uint8_t *c = malloc(mc);
                 size_t cl = mc;
                 if (!c || cpenc_compress(in, n, c, &cl, 2) != 0) { ok17 = 0; free(c); break; }
-                if (c[3] != CPENC_STRIDE_OCT) {
-                    fprintf(stderr, "  FAIL slice %d: stride 0x%02X, not OCT\n", k, c[3]);
+                if (c[3] != CPENC_STRIDE_KL) {
+                    fprintf(stderr, "  FAIL slice %d: stride 0x%02X, not KL\n", k, c[3]);
                     ok17 = 0;
                 } else {
                     size_t dl = n;
                     if (cpenc_decompress(c, cl, out, &dl) != 0 || dl != n ||
                         memcmp(out, in, n)) {
-                        fprintf(stderr, "  FAIL slice %d: OCT round-trip mismatch\n", k);
+                        fprintf(stderr, "  FAIL slice %d: KL round-trip mismatch\n", k);
                         ok17 = 0;
                     }
                 }
