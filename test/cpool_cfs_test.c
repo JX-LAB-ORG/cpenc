@@ -1,7 +1,7 @@
 /* cpool_cfs_test — linked mode: cpool spills into a cfs swap partition via
  * the backend callbacks, then blocks are read back (swapped in) intact.
  *
- * Build (from /root/libcpool):
+ * Build (from the libcpool directory):
  *   cc -std=c11 -Wall -O3 -march=armv8-a+simd -I. -I../libcfs \
  *       test/cpool_cfs_test.c cpool.o cpenc.o \
  *       ../libcfs/cfs.o ../libcfs/cfs_part.o ../libcfs/cfs_mkfs_fat32.o \

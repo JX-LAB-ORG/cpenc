@@ -80,7 +80,7 @@ int main(int argc, char **argv) {
         printf("\n");
     }
     /* write the failing prefix so it can be poked at directly */
-    FILE *o = fopen("/root/bench/fail.bin", "wb");
-    if (o) { fwrite(src, 1, hi, o); fclose(o); printf("wrote failing prefix to /root/bench/fail.bin\n"); }
+    FILE *o = fopen("fail.bin", "wb");
+    if (o) { fwrite(src, 1, hi, o); fclose(o); printf("wrote failing prefix to fail.bin\n"); }
     return 1;
 }
