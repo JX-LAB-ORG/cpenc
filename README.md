@@ -2,6 +2,8 @@
 
 ![license](https://img.shields.io/badge/license-GPL--3.0--only-blue)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25823236.svg)](https://doi.org/10.5281/zenodo.25823236)
+
 Compress one block of data into a self-contained CPEnc stream, and get it back
 byte for byte. No container, no filesystem, no daemon: memory in, memory out.
 
