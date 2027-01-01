@@ -33,30 +33,6 @@ static int rt(const uint8_t *in, size_t n) {
     return ok;
 }
 
-/* ── datasets for the stride matrix in [c14] ────────────────────────
- * Each seeds rng_state itself so the matrix does not depend on what the
- * earlier tests consumed.  The sizes were measured: the encoder commits to
- * the named stride for each of these. */
-static void gen_random(uint8_t *b, size_t n) {
-    rng_state = 0xC0FFEE;
-    for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(rnd() & 0xFF);
-}
-static void gen_hexdump(uint8_t *b, size_t n) {
-    static const char h[] = "0123456789ABCDEF";
-    rng_state = 0x12345;
-    for (size_t i = 0; i < n; i++)
-        b[i] = (i % 33 == 32) ? '\n' : (uint8_t)h[rnd() & 15];
-}
-/* high byte a slow ramp, low byte random: two very different statistics in
- * one block, which is what makes the encoder split it into segments */
-static void gen_plane(uint8_t *b, size_t n) {
-    rng_state = 0x2222;
-    for (size_t i = 0; i + 1 < n; i += 2) {
-        b[i] = (uint8_t)((i / 2) / 16);
-        b[i + 1] = (uint8_t)(rnd() & 0xFF);
-    }
-    if (n & 1) b[n - 1] = 0;
-}
 /* source-like text with a wide identifier vocabulary: BWT2 territory */
 static void gen_source(uint8_t *b, size_t n) {
     static const char *syl[] = {
@@ -80,31 +56,6 @@ static void gen_source(uint8_t *b, size_t n) {
         if (take > n - o) take = n - o;
         memcpy(b + o, line, take);
         o += take;
-    }
-}
-/* a fixed log template repeated: the reference layer's long exact matches */
-static void gen_log(uint8_t *b, size_t n) {
-    static const char l[] = "2026-10-16 ERROR something failed with code 42\n";
-    for (size_t i = 0; i < n; i++) b[i] = (uint8_t)l[i % (sizeof l - 1)];
-}
-/* fixed-width records, a small pool of keys: REF2's columnar shape */
-static void gen_kv(uint8_t *b, size_t n) {
-    rng_state = 0x999;
-    size_t i = 0;
-    while (i + 32 <= n) {
-        uint32_t k = rnd() % 64;
-        memcpy(b + i, &k, 4); memcpy(b + i + 4, &k, 4);
-        memset(b + i + 8, 0, 24);
-        i += 32;
-    }
-    while (i < n) b[i++] = 0;
-}
-/* a u32 counter table: the plain stride path (ds picks stride 1) */
-static void gen_u32table(uint8_t *b, size_t n) {
-    for (size_t i = 0; i + 3 < n; i += 4) {
-        uint32_t v = (uint32_t)(i / 4) * 7u;
-        b[i] = (uint8_t)v; b[i+1] = (uint8_t)(v >> 8);
-        b[i+2] = (uint8_t)(v >> 16); b[i+3] = (uint8_t)(v >> 24);
     }
 }
 
@@ -445,13 +396,19 @@ int main(void) {
                         o += (o + 1000 < n) ? 1000 : (n - o);
                         break;
                     case 4:  /* plain text */
-                        in[o++] = (uint8_t)("the quick brown fox jumps over the lazy dog "[(o % 44)]);
+                        {
+                            size_t idx = o++;
+                            in[idx] = (uint8_t)("the quick brown fox jumps over the lazy dog "[(idx % 44)]);
+                        }
                         break;
                     default: /* the reported shape: a constant 4096-byte prefix
                               * then nine hex digits and a newline, which folds
                               * to one dense group just over 1MiB */
-                        if (o < 4096) in[o++] = 'A';
-                        else in[o++] = ((o - 4096) % 10 == 9) ? '\n' : 'B';
+                        {
+                            size_t idx = o++;
+                            if (idx < 4096) in[idx] = 'A';
+                            else in[idx] = ((idx - 4096) % 10 == 9) ? '\n' : 'B';
+                        }
                         break;
                     }
                 }
