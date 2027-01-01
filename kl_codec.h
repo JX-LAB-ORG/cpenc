@@ -97,6 +97,36 @@ static inline void kl_wild_copy16(uint8_t *dst, const uint8_t *src, size_t len) 
 #endif
 }
 
+/* Wide SIMD wild-copy: caller guarantees avail = (dend - dst) >= len + stride
+ * and non-overlapping stride (off >= stride). Zero OOB writes. */
+static inline void kl_wild_copy_wide(uint8_t *dst, const uint8_t *src, size_t len,
+                                     size_t off, size_t avail) {
+#if defined(__AVX512F__)
+    if (off >= 64 && avail >= len + 64) {
+        size_t k = 0;
+        do {
+            __m512i v = _mm512_loadu_si512((const void *)(src + k));
+            _mm512_storeu_si512((void *)(dst + k), v);
+            k += 64;
+        } while (k < len);
+        return;
+    }
+#endif
+#if defined(__AVX2__)
+    if (off >= 32 && avail >= len + 32) {
+        size_t k = 0;
+        do {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(src + k));
+            _mm256_storeu_si256((__m256i *)(dst + k), v);
+            k += 32;
+        } while (k < len);
+        return;
+    }
+#endif
+    (void)off; (void)avail;
+    kl_wild_copy16(dst, src, len);
+}
+
 /* ---------- Fast Binary-Heap Canonical Huffman ---------- */
 typedef struct { uint32_t freq; uint16_t idx; } KlHeapItem;
 
@@ -672,8 +702,13 @@ static size_t kl_encode_block(const uint8_t *src, size_t n, uint8_t *dst, size_t
     return tot;
 }
 
+/* Zero-malloc per-thread scratch for typical <=128 KiB KL segments */
+#define KL_DEC_TLS_CAP (262144u)
+
 /* Fuzz-safe Turbo Decoder: zero OOB writes even when dst has exact size n_out! */
 static int kl_decode_block(const uint8_t *src, size_t src_len, uint8_t *dst, size_t n_out) {
+    static _Thread_local uint8_t kl_dec_tls[KL_DEC_TLS_CAP];
+
     if (src_len < 36 || n_out > 524288) return -1;
     kl_init_tables();
 
@@ -691,13 +726,21 @@ static int kl_decode_block(const uint8_t *src, size_t src_len, uint8_t *dst, siz
     uint64_t need = 36ull + l_lit + l_tok + l_oc + l_ext + n_obits;
     if (need != (uint64_t)src_len) return -1;
 
-    /* Single scratch alloc with +32B pad on lits for safe wild 8B load */
-    size_t sz_l = (size_t)n_lit + 32;
+    /* Single scratch with +64B pad on lits for safe wild 16B/32B/64B SIMD load */
+    size_t sz_l = (size_t)n_lit + 64;
     size_t sz_t = (size_t)n_tok + 16;
     size_t sz_o = (size_t)n_off + 16;
     size_t sz_e = (size_t)n_ext + 16;
-    uint8_t *buf = (uint8_t *)malloc(sz_l + sz_t + sz_o + sz_e);
-    if (!buf) return -2;
+    size_t total_buf = sz_l + sz_t + sz_o + sz_e;
+    uint8_t *buf;
+    int heap_buf = 0;
+    if (__builtin_expect(total_buf <= KL_DEC_TLS_CAP, 1)) {
+        buf = kl_dec_tls;
+    } else {
+        buf = (uint8_t *)malloc(total_buf);
+        if (!buf) return -2;
+        heap_buf = 1;
+    }
 
     uint8_t *lits   = buf;
     uint8_t *toks   = lits + sz_l;
@@ -705,13 +748,13 @@ static int kl_decode_block(const uint8_t *src, size_t src_len, uint8_t *dst, siz
     uint8_t *exts   = ocodes + sz_o;
 
     const uint8_t *p = src + 36;
-    if (kl_huff4_decompress(p, l_lit, n_lit, lits) != 0) { free(buf); return -1; }
+    if (kl_huff4_decompress(p, l_lit, n_lit, lits) != 0) goto fail;
     p += l_lit;
-    if (kl_huff4_decompress(p, l_tok, n_tok, toks) != 0) { free(buf); return -1; }
+    if (kl_huff4_decompress(p, l_tok, n_tok, toks) != 0) goto fail;
     p += l_tok;
-    if (kl_huff4_decompress(p, l_oc, n_off, ocodes) != 0) { free(buf); return -1; }
+    if (kl_huff4_decompress(p, l_oc, n_off, ocodes) != 0) goto fail;
     p += l_oc;
-    if (kl_huff4_decompress(p, l_ext, n_ext, exts) != 0) { free(buf); return -1; }
+    if (kl_huff4_decompress(p, l_ext, n_ext, exts) != 0) goto fail;
     p += l_ext;
 
     const uint8_t *obp = p;
@@ -732,38 +775,49 @@ static int kl_decode_block(const uint8_t *src, size_t src_len, uint8_t *dst, siz
         if (__builtin_expect(ll == 3, 0)) {
             uint8_t x;
             do {
-                if (__builtin_expect(ep >= eend, 0)) { free(buf); return -1; }
+                if (__builtin_expect(ep >= eend, 0)) goto fail;
                 x = *ep++; ll += x;
-                if (__builtin_expect(ll > n_out, 0)) { free(buf); return -1; }
+                if (__builtin_expect(ll > n_out, 0)) goto fail;
             } while (x == 255);
         }
         if (__builtin_expect((size_t)(lend - lp) < ll || (size_t)(dend - op) < ll, 0)) {
-            free(buf); return -1;
+            goto fail;
         }
+#if defined(__SSE2__)
+        if (__builtin_expect(ll <= 16 && op < dsafe, 1)) {
+            __m128i lv = _mm_loadu_si128((const __m128i *)lp);
+            _mm_storeu_si128((__m128i *)op, lv);
+        } else if (ll) {
+            size_t avail = (size_t)(dend - op);
+            if (avail >= ll + 64) kl_wild_copy_wide(op, lp, ll, 64, avail);
+            else memcpy(op, lp, ll);
+        }
+#else
         if (__builtin_expect(ll <= 8 && op < dsafe, 1)) {
             uint64_t lv; memcpy(&lv, lp, 8); memcpy(op, &lv, 8);
         } else if (ll) {
             memcpy(op, lp, ll);
         }
+#endif
         op += ll; lp += ll;
 
         size_t ml = (tok & 15) + 3;
         if (__builtin_expect(ml == 18, 0)) {
             uint8_t x;
             do {
-                if (__builtin_expect(ep >= eend, 0)) { free(buf); return -1; }
+                if (__builtin_expect(ep >= eend, 0)) goto fail;
                 x = *ep++; ml += x;
-                if (__builtin_expect(ml > n_out, 0)) { free(buf); return -1; }
+                if (__builtin_expect(ml > n_out, 0)) goto fail;
             } while (x == 255);
         }
-        if (__builtin_expect((size_t)(dend - op) < ml, 0)) { free(buf); return -1; }
+        if (__builtin_expect((size_t)(dend - op) < ml, 0)) goto fail;
 
         uint32_t rr = (tok >> 4) & 3u;
         uint32_t off;
         if (__builtin_expect(rr == 3u, 1)) {
-            if (__builtin_expect(ocp >= ocend || obp > ob_lim, 0)) { free(buf); return -1; }
+            if (__builtin_expect(ocp >= ocend || obp > ob_lim, 0)) goto fail;
             uint32_t oc = *ocp++;
-            if (__builtin_expect(oc >= KL_OC_MAX, 0)) { free(buf); return -1; }
+            if (__builtin_expect(oc >= KL_OC_MAX, 0)) goto fail;
             uint64_t w; memcpy(&w, obp, 8);
             uint32_t extra = (uint32_t)(w >> bitpos) & kl_oc_mask[oc];
             bitpos += kl_oc_bits[oc];
@@ -778,14 +832,18 @@ static int kl_decode_block(const uint8_t *src, size_t src_len, uint8_t *dst, siz
         } else {
             off = r2; r2 = r1; r1 = r0; r0 = off;
         }
-        if (__builtin_expect(off == 0 || off > (size_t)(op - dst), 0)) { free(buf); return -1; }
+        if (__builtin_expect(off == 0 || off > (size_t)(op - dst), 0)) goto fail;
 
         const uint8_t *mp = op - off;
-        if (__builtin_expect(off >= 16 && op + ml + 16 <= dend, 1)) {
+        size_t avail = (size_t)(dend - op);
+        if (__builtin_expect(off >= 16 && avail >= ml + 16, 1)) {
 #if defined(__SSE2__)
-            __m128i v = _mm_loadu_si128((const __m128i *)mp);
-            _mm_storeu_si128((__m128i *)op, v);
-            if (__builtin_expect(ml > 16, 0)) kl_wild_copy16(op + 16, mp + 16, ml - 16);
+            if (__builtin_expect(ml <= 16, 1)) {
+                __m128i v = _mm_loadu_si128((const __m128i *)mp);
+                _mm_storeu_si128((__m128i *)op, v);
+            } else {
+                kl_wild_copy_wide(op, mp, ml, off, avail);
+            }
 #else
             kl_wild_copy16(op, mp, ml);
 #endif
@@ -798,10 +856,14 @@ static int kl_decode_block(const uint8_t *src, size_t src_len, uint8_t *dst, siz
     }
 
     size_t rem = (size_t)(dend - op);
-    if ((size_t)(lend - lp) != rem) { free(buf); return -1; }
+    if ((size_t)(lend - lp) != rem) goto fail;
     if (rem) memcpy(op, lp, rem);
-    free(buf);
+    if (heap_buf) free(buf);
     return 0;
+
+fail:
+    if (heap_buf) free(buf);
+    return -1;
 }
 
 #endif /* KL_CODEC_H */

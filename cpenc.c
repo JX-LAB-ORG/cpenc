@@ -3172,6 +3172,27 @@ int cpenc_decompress_range(const void *sv, size_t sl, void *dv, size_t dcap,
         return 0;
     }
 
+    /* Fast path: top-level CPENC_STRIDE_RAW with lag == CPENC_LAG_NONE.
+     * Payload is contiguous plaintext at a fixed offset, so slice directly
+     * without allocating or decoding the whole block. */
+    if (h.stride == CPENC_STRIDE_RAW && (size_t)h.original_size == orig_len) {
+        size_t hdr_extra = (h.version >= 3) ? 1u : 0u;
+        size_t crc_extra = (h.version >= 8) ? 4u : 0u;
+        if (sl >= CPENC_HEADER_SIZE + hdr_extra + orig_len + crc_extra &&
+            (size_t)h.compressed_size == hdr_extra + orig_len + crc_extra) {
+            int lag_idx = (h.version >= 3) ? s[CPENC_HEADER_SIZE] : CPENC_LAG_NONE;
+            if (lag_idx == CPENC_LAG_NONE) {
+                const uint8_t *payload = s + CPENC_HEADER_SIZE + hdr_extra;
+                if (h.version >= 8) {
+                    uint32_t want_crc = ld32le(payload + orig_len);
+                    if (cpenc_crc32(payload, orig_len) != want_crc) return -1;
+                }
+                memcpy(d, payload + off, len);
+                return 0;
+            }
+        }
+    }
+
     /* A HEX wrapper records the folded length, so its stride is not SEG and
      * it cannot be range-decoded; neither can a SEG header whose size does
      * not match what the container says the block holds.  Both fall through

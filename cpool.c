@@ -683,6 +683,14 @@ int cpool_write_patch(CPool *p, CHandle h, size_t off, const void *src, size_t l
         return 0;
     }
 
+    /* Fast path 1.5: Tier 1 warm uncompressed block -> direct in-place memcpy */
+    if (b->tier == 1 && b->warm_ptr && (p->cfg.flags & CPOOL_NO_COMPRESS)) {
+        memcpy((uint8_t *)b->warm_ptr + off, src, len);
+        p->st.hot_hits++;
+        pthread_mutex_unlock(&p->lock);
+        return 0;
+    }
+
     /* Fast path 2: Tier 1 warm compressed block -> O(1) CPENC_STRIDE_PATCH (0xF5) */
     if (b->tier == 1 && b->warm_ptr && !(p->cfg.flags & CPOOL_NO_COMPRESS)) {
         uint32_t np = 0;
@@ -703,8 +711,12 @@ int cpool_write_patch(CPool *p, CHandle h, size_t off, const void *src, size_t l
                         return 0;
                     }
                 }
-                /* Allocate slightly oversized warm slot (with 256B patch slack) so next patches are in-place O(1) */
-                size_t want = need + 256u;
+                /* Scale patch slack with write size (e.g. 4x 4KiB) capped at remaining patch budget */
+                size_t slack = (len > 256u) ? (len * 4u) : 256u;
+                size_t rem_budget = (thresh > pbytes + 12u + len) ? (thresh - (pbytes + 12u + len)) : 0u;
+                if (slack > rem_budget) slack = rem_budget;
+                if (slack < 256u) slack = 256u;
+                size_t want = need + slack;
                 if (make_space(p, want)) {
                     size_t alloc_sz = 0;
                     void *nwp = fl_alloc(p, want, &alloc_sz);
