@@ -521,7 +521,8 @@ static void vfeat(const uint8_t *p, size_t n, VFeat *f, int with_rho) {
                     h = (h ^ q[i]) * 0x100000001b3ULL;
                 }
                 int net = (int)q[RG-1] - (int)q[0];
-                if (net > 127) net -= 256; if (net < -128) net += 256;
+                if (net > 127) net -= 256;
+                if (net < -128) net += 256;
                 mu[r] = (double)sum / RG;
                 sl[r] = (double)net / RG;
                 hh[r] = h;
@@ -551,8 +552,10 @@ static void vfeat(const uint8_t *p, size_t n, VFeat *f, int with_rho) {
         for (size_t i = 2; i < k; i++) {
             int k1 = (int)p[i] - (int)p[i-1];
             int k0 = (int)p[i-1] - (int)p[i-2];
-            if (k1 > 127) k1 -= 256; if (k1 < -128) k1 += 256;
-            if (k0 > 127) k0 -= 256; if (k0 < -128) k0 += 256;
+            if (k1 > 127) k1 -= 256;
+            if (k1 < -128) k1 += 256;
+            if (k0 > 127) k0 -= 256;
+            if (k0 < -128) k0 += 256;
             int d = k1 - k0; if (d < 0) d = -d;
             if (d <= 2) c2++;
         }
@@ -635,14 +638,17 @@ static void vfeat(const uint8_t *p, size_t n, VFeat *f, int with_rho) {
             for (int j = 0; j < BS; j++) sum += q[j];
             for (int j = 0; j + 1 < BS; j++) {
                 int d = (int)q[j+1] - (int)q[j];
-                if (d > 127) d -= 256; if (d < -128) d += 256;
+                if (d > 127) d -= 256;
+                if (d < -128) d += 256;
                 kacc += (unsigned)(d < 0 ? -d : d);
             }
             for (int j = 0; j + 2 < BS; j++) {
                 int d1 = (int)q[j+1] - (int)q[j];
                 int d2 = (int)q[j+2] - (int)q[j+1];
-                if (d1 > 127) d1 -= 256; if (d1 < -128) d1 += 256;
-                if (d2 > 127) d2 -= 256; if (d2 < -128) d2 += 256;
+                if (d1 > 127) d1 -= 256;
+                if (d1 < -128) d1 += 256;
+                if (d2 > 127) d2 -= 256;
+                if (d2 < -128) d2 += 256;
                 int dd = d2 - d1;
                 k2acc += (unsigned)(dd < 0 ? -dd : dd);
             }
